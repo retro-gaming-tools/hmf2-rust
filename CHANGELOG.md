@@ -2,6 +2,10 @@
 
 Newest first. Each version has a tag `v<version>`, and `./changes.sh <old> <new>` shows the full diff between two of them.
 
+## 0.5.1-beta (2026-11-29)
+
+- No more thin light line at the right edge of the blue water bar when the HUD is drawn larger than the original's pixel size.
+
 ## 0.5-beta (2026-11-29)
 
 The first public release.

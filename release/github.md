@@ -2,29 +2,23 @@ FAKK 2 Recompiled: Heavy Metal: F.A.K.K. 2 (Ritual Entertainment, 2000) as a nat
 
 **You need your own copy of Heavy Metal: F.A.K.K. 2**: an installed game patched to 1.02 (any language), or its CD (with the UK patch 1.02 for a CD that needs it). No game data is included.
 
-## Changes in 0.5-beta
+## Changes in 0.5.1-beta
 
-The first public release.
-
-- Any resolution, with Hor+ widescreen: a wide screen shows more at the sides, with a *Field of view* row in the launcher, and the HUD scales to the screen (F8 steps its size).
-- The whole game: menus, every level, cut-scenes, saving and loading, music and sound.
-- Keyboard and mouse as in the original, and a controller, with a light push of the left stick to walk.
-- Installing from the CD (a drive, a disc image or copied files), with the UK patch 1.02 added for a CD that needs it, and the CD's other language packs.
-- A launcher in the look of the game's menus, with white text and colours that colour-blind players can tell apart.
+- No more thin light line at the right edge of the blue water bar when the HUD is drawn larger than the original's pixel size.
 
 The full history is in `CHANGELOG.md`.
 
 ## Downloads
 
-- `fakk2-rust-0.5-beta-windows-x64.zip`: unzip anywhere and start the program. Windows may warn that the program is from an unknown publisher, because it isn't code-signed: choose "More info", then "Run anyway".
-- `fakk2-rust-0.5-beta-linux-x64.AppImage`: make it executable and start it.
-- `fakk2-rust-0.5-beta-SHA256SUMS.txt`: checksums of both.
+- `fakk2-rust-0.5.1-beta-windows-x64.zip`: unzip anywhere and start the program. Windows may warn that the program is from an unknown publisher, because it isn't code-signed: choose "More info", then "Run anyway".
+- `fakk2-rust-0.5.1-beta-linux-x64.AppImage`: make it executable and start it.
+- `fakk2-rust-0.5.1-beta-SHA256SUMS.txt`: checksums of both.
 
 In the launcher, pick your game folder, CD or disc image, or drop it onto the window.
 
 ## Status
 
-This is the first release. If something doesn't work, please open an issue and attach `fakk2-rust.log` from beside the program.
+If something doesn't work, please open an issue and attach `fakk2-rust.log` from beside the program.
 
 ## Checking these files
 

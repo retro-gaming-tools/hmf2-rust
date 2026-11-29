@@ -255,11 +255,68 @@ fn buffer(cpu: &mut Cpu, index: usize, name: &CStr) -> u32 {
 /// clamp-to-edge, while today's blend in the black border colour at a
 /// texture's edge, which draws lines between the menus' tiles.
 fn wrap(parameter: u32, value: u32) -> u32 {
-    const WRAP_S: u32 = 0x2802;
-    const WRAP_T: u32 = 0x2803;
-    const CLAMP: u32 = 0x2900;
-    const CLAMP_TO_EDGE: u32 = 0x812f;
     if matches!(parameter, WRAP_S | WRAP_T) && value == CLAMP { CLAMP_TO_EDGE } else { value }
+}
+
+const WRAP_S: u32 = 0x2802;
+const WRAP_T: u32 = 0x2803;
+const CLAMP: u32 = 0x2900;
+const REPEAT: u32 = 0x2901;
+const CLAMP_TO_EDGE: u32 = 0x812f;
+
+/// The engine's image table (`R_CreateImage`, 0x46e460; `docs/formats.md`):
+/// one entry per image, its GL texture number the entry's index plus 0x400.
+struct Image;
+impl Image {
+    const TABLE: u32 = 0x00ce_fbc8;
+    const SIZE: u32 = 0x7c;
+    const NAME: u32 = 0x00;
+    const NAME_LENGTH: u32 = 64;
+    const TEXTURE: u32 = 0x50;
+    const FIRST_TEXTURE: u32 = 0x400;
+    const COUNT: u32 = 0x600;
+
+    /// The name of the image that has GL texture `texture`, if it is one.
+    fn name(cpu: &Cpu, texture: u32) -> Option<String> {
+        let index = texture.checked_sub(Self::FIRST_TEXTURE).filter(|&index| index < Self::COUNT)?;
+        let entry = Self::TABLE + index * Self::SIZE;
+        if cpu.r32(entry + Self::TEXTURE) != texture {
+            return None;
+        }
+        let bytes = cpu.bytes(entry + Self::NAME, Self::NAME_LENGTH);
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    }
+}
+
+/// Whether an image of the HUD should not repeat. The HUD's pictures are
+/// drawn once each, but some shaders load them with `map` (repeat) instead of
+/// `clampmap`, such as the water bar's additive mask. At the original's pixel
+/// size each pixel hit a texel's centre; scaled up, the last pixel column
+/// blends in the wrapped first column and draws a thin light line at the
+/// piece's edge. The textures that scroll across a bar have to repeat.
+pub fn hud_image_clamps(name: &str) -> bool {
+    const SCROLLING: [&str; 3] = ["bubbles", "hudwater", "hudplasma"];
+    let name = name.to_ascii_lowercase().replace('\\', "/");
+    let Some(file) = name.strip_prefix("textures/hud/") else { return false };
+    let stem = file.split('.').next().unwrap_or(file);
+    !SCROLLING.contains(&stem)
+}
+
+/// The wrap mode for the bound texture: `wrap`, and clamp-to-edge for the
+/// HUD's pictures loaded as repeating.
+fn texture_wrap(cpu: &Cpu, parameter: u32, value: u32) -> u32 {
+    const TEXTURE_BINDING_2D: u32 = 0x8069;
+    if !matches!(parameter, WRAP_S | WRAP_T) || value != REPEAT {
+        return wrap(parameter, value);
+    }
+    let get: unsafe extern "system" fn(u32, *mut i32) = unsafe { std::mem::transmute(address(229, c"glGetIntegerv")) };
+    let mut bound = 0i32;
+    unsafe { get(TEXTURE_BINDING_2D, &mut bound) };
+    match Image::name(cpu, bound as u32) {
+        Some(name) if hud_image_clamps(&name) => CLAMP_TO_EDGE,
+        _ => value,
+    }
 }
 
 /// The game sets no anisotropic filtering (its cards had none), so the player's choice goes on
@@ -295,7 +352,7 @@ fn add_anisotropy(target: u32, parameter: u32, filter: u32) {
 
 fn tex_parameter_i(cpu: &mut Cpu) -> u32 {
     let (target, parameter) = (cpu.arg(0), cpu.arg(1));
-    let value = wrap(parameter, cpu.arg(2));
+    let value = texture_wrap(cpu, parameter, cpu.arg(2));
     let call: unsafe extern "system" fn(u32, u32, u32) = unsafe { std::mem::transmute(address(31, c"glTexParameteri")) };
     unsafe { call(target, parameter, value) };
     add_anisotropy(target, parameter, value);
@@ -305,7 +362,7 @@ fn tex_parameter_i(cpu: &mut Cpu) -> u32 {
 fn tex_parameter_f(cpu: &mut Cpu) -> u32 {
     let (target, parameter) = (cpu.arg(0), cpu.arg(1));
     let value = f32::from_bits(cpu.arg(2));
-    let value = if value.fract() == 0.0 && value >= 0.0 { wrap(parameter, value as u32) as f32 } else { value };
+    let value = if value.fract() == 0.0 && value >= 0.0 { texture_wrap(cpu, parameter, value as u32) as f32 } else { value };
     let call: unsafe extern "system" fn(u32, u32, f32) = unsafe { std::mem::transmute(address(33, c"glTexParameterf")) };
     unsafe { call(target, parameter, value) };
     if value.fract() == 0.0 && value >= 0.0 {
@@ -468,7 +525,7 @@ pub fn find_gdi(name: &str) -> Option<GuestFn> {
 
 #[cfg(test)]
 mod tests {
-    use super::{hud_rect, hud_scale, menu_rect, scaled_frame};
+    use super::{hud_image_clamps, hud_rect, hud_scale, menu_rect, scaled_frame};
 
     #[test]
     fn hud_sizes_follow_the_screen_height() {
@@ -478,6 +535,16 @@ mod tests {
         // Original, and never smaller than the pixels.
         assert_eq!(hud_scale(0.0, 2160), 1.0);
         assert_eq!(hud_scale(0.75, 480), 1.0);
+    }
+
+    #[test]
+    fn hud_pictures_clamp_but_scrolling_textures_repeat() {
+        assert!(hud_image_clamps("textures/hud/water_gradient4_mask.tga"));
+        assert!(hud_image_clamps("textures/HUD/health_gradient3.tga"));
+        assert!(!hud_image_clamps("textures/hud/bubbles.tga"));
+        assert!(!hud_image_clamps("textures/hud/hudwater.tga"));
+        assert!(!hud_image_clamps("textures/hud/hudplasma.tga"));
+        assert!(!hud_image_clamps("textures/liquids/blue_water1.tga"));
     }
 
     #[test]
