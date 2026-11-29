@@ -1,0 +1,36 @@
+{
+  "name": "fakk2",
+  "title": "Heavy Metal: F.A.K.K. 2",
+  "needs": "Heavy Metal: F.A.K.K. 2 with the official patch 1.02 (any language), or its CD (with the UK patch 1.02 file for a CD that needs it)",
+  "recompVersion": "0.5-beta",
+  "recompRepo": "retro-gaming-tools/hmf2-rust",
+  "recompCommand": "fakk2.exe +set r_mode -1 +set r_customwidth {desktop-width} +set r_customheight {desktop-height} +set com_maxfps 0 +set in_mouse -1 +set in_joystick 1 +exec fakk2-rust-pad.cfg",
+  "recompRegistry": [
+    "SOFTWARE\\Ritual\\FAKK2\\PATH=D:\\"
+  ],
+  "recompCd": "FAKK2",
+  "recompFiles": {
+    "fakk2.exe": "681bc51c3343d01d772c5ae4aae7523ae4547350b243c875156e138043335785",
+    "fakk/gamex86.dll": "f7f54f7239718c2cd534e05d4243a6acfdbe1531b2ba7c5ba59bf31c4bc25637",
+    "fakk/cgamex86.dll": "0ba4dc3e71897cc358e3042a534c88189d677ae64aeafbadfc13cc3477675f3d",
+    "fakk2.exe@uk": "7e62194abd4e4f7e0c8eff3702fe1b912cd5f98d153834ad3c4bc2c926610430",
+    "fakk/gamex86.dll@uk": "bcf1453af72ca653e61984c8eb1ba437f3a83fc968778dc5f09c7958183408c5",
+    "fakk/cgamex86.dll@uk": "95d23329163d632b2f99c4c9c8dd97463c55d107a1512a8c495020761b1e3266"
+  },
+  "recompVersionNames": {
+    "fakk2.exe": "patch 1.02"
+  },
+  "launcherTheme": {
+    "style": "rust",
+    "background": "241c18",
+    "panel": "342a24",
+    "selected": "5c3a26",
+    "border": "c8885a",
+    "text": "ffffff",
+    "value": "ffffff",
+    "good": "a8d4ff",
+    "bad": "ffb050",
+    "dim": "d0c4b8",
+    "warning": "ffd870"
+  }
+}
