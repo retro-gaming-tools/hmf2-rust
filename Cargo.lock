@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "fakk2-rust"
-version = "0.5.1-beta"
+version = "0.5.2-beta"
 dependencies = [
  "recomp-runtime",
 ]

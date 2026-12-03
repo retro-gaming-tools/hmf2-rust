@@ -184,6 +184,13 @@ pub fn display_name(key: u32) -> String {
 mod tests {
     use super::*;
 
+    /// The tests that change the one table of keys take turns: run side by side,
+    /// one's `reset` undid another's `set` (a full check failed on it, 2026-12-03).
+    fn table() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|broken| broken.into_inner())
+    }
+
     #[test]
     fn names_read_back() {
         for key in [f(1), f(9), f(12), 'q' as u32, '7' as u32, 0x4000_0049] {
@@ -206,6 +213,7 @@ mod tests {
 
     #[test]
     fn a_controller_button_is_a_hotkey() {
+        let _turn = table();
         reset();
         set(FULLSCREEN, pad(4));
         assert_eq!(action(pad(4)), Some(FULLSCREEN));
@@ -219,6 +227,7 @@ mod tests {
 
     #[test]
     fn a_hotkey_can_be_turned_off() {
+        let _turn = table();
         reset();
         set(FULLSCREEN, NONE);
         set(STATS, NONE);
@@ -234,6 +243,7 @@ mod tests {
 
     #[test]
     fn keys_never_share_and_save() {
+        let _turn = table();
         reset();
         // Giving the frame counter the fullscreen key swaps the two.
         set(STATS, f(11));

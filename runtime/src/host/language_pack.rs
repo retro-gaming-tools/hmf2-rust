@@ -4,20 +4,41 @@
 //! The launcher's "Language disc" row names a CD (a folder, a mounted drive or
 //! an image), its "Language" row one of the packs on it, and the game's opens
 //! of `fakk/pak1.pk3` are then given that pack. The game folder isn't changed.
+//!
+//! A CD made for one language (the US, Argentine and Russian ones) has that pack
+//! as `INSTALL/FAKK/PAK1.PK3`, with no language folder; its size says which it is.
 
 use super::disc;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The CD's language folders and the names the launcher shows.
-pub const LANGUAGES: [(&str, &str); 5] = [("ENU", "English"), ("DEU", "Deutsch"), ("FRA", "Francais"), ("ESP", "Espanol"), ("ITA", "Italiano")];
+/// The language codes and the names the launcher shows: the CD's language
+/// folders, then `RUS` and `OWN` for CDs of one language, which have no folders.
+pub const LANGUAGES: [(&str, &str); 7] = [("ENU", "English"), ("DEU", "Deutsch"), ("FRA", "Francais"), ("ESP", "Espanol"), ("ITA", "Italiano"), ("RUS", "Russian"), (OWN, "CD's own")];
+
+/// A one-language CD's pack of a size not known.
+const OWN: &str = "OWN";
+
+/// The pack of a CD of one language.
+const LOOSE: &str = "INSTALL/FAKK/PAK1.PK3";
+
+/// The packs seen on such CDs, by size: the US and Argentine CDs' (the Europe
+/// CD's English one) and the Russian CD's (Buka).
+const LOOSE_SIZES: [(u64, &str); 2] = [(37_092_091, "ENU"), (36_347_145, "RUS")];
 
 /// The file the installer copies, as the game opens it.
 const GAME_FILE: &str = "fakk/pak1.pk3";
 
-/// A pack's place on the CD.
-fn disc_file(code: &str) -> String {
-    format!("INSTALL/FAKK/{code}/PAK1.PK3")
+/// The packs on a CD, as (code, place on the CD) in `LANGUAGES` order.
+/// `size_of` gives the size of the file at a place, if it's there.
+pub fn packs(size_of: impl Fn(&str) -> Option<u64>) -> Vec<(&'static str, String)> {
+    let in_folders: Vec<_> = LANGUAGES.iter().map(|(code, _)| (*code, format!("INSTALL/FAKK/{code}/PAK1.PK3"))).filter(|(_, place)| size_of(place).is_some()).collect();
+    if !in_folders.is_empty() {
+        return in_folders;
+    }
+    let Some(size) = size_of(LOOSE) else { return Vec::new() };
+    let code = LOOSE_SIZES.iter().find(|(known, _)| *known == size).map_or(OWN, |(_, code)| code);
+    vec![(code, LOOSE.to_string())]
 }
 
 /// The pack the game gets in place of its own, once chosen.
@@ -61,17 +82,24 @@ fn source(disc_place: &str) -> Option<Result<PathBuf, PathBuf>> {
     None
 }
 
+/// `packs` of a disc copied or mounted as `folder`.
+fn folder_packs(folder: &Path) -> Vec<(&'static str, String)> {
+    packs(|place| find_in(folder, place).and_then(|path| std::fs::metadata(path).ok()).map(|meta| meta.len()))
+}
+
+/// `packs` of a disc image holding these files.
+fn image_packs(files: &[disc::Entry]) -> Vec<(&'static str, String)> {
+    packs(|place| files.iter().find(|entry| entry.path.eq_ignore_ascii_case(place)).map(|entry| entry.size))
+}
+
 /// The codes of the languages a disc holds, in `LANGUAGES` order.
 pub fn available(disc_place: &str) -> Vec<&'static str> {
-    match source(disc_place) {
+    let found = match source(disc_place) {
         None => Vec::new(),
-        Some(Ok(folder)) => LANGUAGES.iter().map(|(code, _)| *code).filter(|code| find_in(&folder, &disc_file(code)).is_some()).collect(),
-        Some(Err(image)) => {
-            let Ok(mut opened) = disc::Disc::open(&image) else { return Vec::new() };
-            let files = opened.files();
-            LANGUAGES.iter().map(|(code, _)| *code).filter(|code| files.iter().any(|entry| entry.path.eq_ignore_ascii_case(&disc_file(code)))).collect()
-        }
-    }
+        Some(Ok(folder)) => folder_packs(&folder),
+        Some(Err(image)) => disc::Disc::open(&image).map_or(Vec::new(), |mut opened| image_packs(&opened.files())),
+    };
+    found.into_iter().map(|(code, _)| code).collect()
 }
 
 /// The launcher's name of a language code.
@@ -86,13 +114,16 @@ pub fn choose(disc_place: &str, code: &str, cache: &Path) -> Result<(), String> 
     if code.is_empty() {
         return Ok(());
     }
-    let wanted = disc_file(code);
+    let missing = |place: &str| format!("{place} has no {} language pack", code.to_uppercase());
+    let place_of = |found: Vec<(&'static str, String)>| found.into_iter().find(|(known, _)| known.eq_ignore_ascii_case(code)).map(|(_, place)| place);
     let pack = match source(disc_place) {
         None => return Err(format!("no language disc at {disc_place}")),
-        Some(Ok(folder)) => find_in(&folder, &wanted).ok_or_else(|| format!("{disc_place} has no {wanted}"))?,
+        Some(Ok(folder)) => place_of(folder_packs(&folder)).and_then(|place| find_in(&folder, &place)).ok_or_else(|| missing(disc_place))?,
         Some(Err(image)) => {
             let mut opened = disc::Disc::open(&image)?;
-            let entry = opened.files().into_iter().find(|entry| entry.path.eq_ignore_ascii_case(&wanted)).ok_or_else(|| format!("{} has no {wanted}", image.display()))?;
+            let files = opened.files();
+            let wanted = place_of(image_packs(&files)).ok_or_else(|| missing(&image.display().to_string()))?;
+            let entry = files.into_iter().find(|entry| entry.path.eq_ignore_ascii_case(&wanted)).ok_or_else(|| missing(&image.display().to_string()))?;
             let copy = cache.join("language-packs").join(code.to_uppercase()).join("pak1.pk3");
             let current = std::fs::metadata(&copy).is_ok_and(|meta| meta.len() == entry.size);
             if !current {
@@ -130,6 +161,25 @@ mod tests {
         let place = folder.display().to_string();
         assert_eq!(available(&place), vec!["ENU", "FRA"]);
         assert!(choose(&place, "DEU", &folder).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_cd_of_one_language_has_its_pack_without_a_folder() {
+        let sized = |files: &'static [(&str, u64)]| packs(move |place| files.iter().find(|(known, _)| known.eq_ignore_ascii_case(place)).map(|(_, size)| *size));
+        let loose = |code: &'static str| vec![(code, LOOSE.to_string())];
+        assert_eq!(sized(&[("Install/fakk/pak1.pk3", 37_092_091)]), loose("ENU"));
+        assert_eq!(sized(&[("INSTALL/FAKK/PAK1.PK3", 36_347_145)]), loose("RUS"));
+        assert_eq!(sized(&[("INSTALL/FAKK/PAK1.PK3", 5)]), loose("OWN"));
+        // Language folders say it themselves.
+        assert_eq!(sized(&[("INSTALL/FAKK/PAK1.PK3", 5), ("INSTALL/FAKK/ITA/PAK1.PK3", 5)]), vec![("ITA", "INSTALL/FAKK/ITA/PAK1.PK3".to_string())]);
+        assert!(sized(&[("INSTALL/FAKK/PAK0.PK3", 5)]).is_empty());
+
+        let folder = std::env::temp_dir().join(format!("fakk2-one-language-{}", std::process::id()));
+        let fakk = folder.join("Install").join("Fakk");
+        std::fs::create_dir_all(&fakk).unwrap();
+        std::fs::write(fakk.join("Pak1.pk3"), b"PK").unwrap();
+        assert_eq!(available(&folder.display().to_string()), vec!["OWN"]);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

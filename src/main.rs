@@ -20336,7 +20336,7 @@ static TABLE: &[(u32, GuestFn)] = &[
 static GAME: loader::Game = loader::Game {
     title: "Heavy Metal: F.A.K.K. 2",
     version: include_str!("../VERSION").trim_ascii(),
-    needs: "Heavy Metal: F.A.K.K. 2 with the official patch 1.02 (any language), or its CD (with the UK patch 1.02 file for a CD that needs it)",
+    needs: "Heavy Metal: F.A.K.K. 2 with the official patch 1.02 (any language), or its CD (with the UK or US patch 1.02 file for a CD that needs it)",
     command: "fakk2.exe +set r_mode -1 +set r_customwidth {desktop-width} +set r_customheight {desktop-height} +set com_maxfps 0 +set in_mouse -1 +set in_joystick 1 +exec fakk2-rust-pad.cfg",
     switches: &[],
     renderers: &[],

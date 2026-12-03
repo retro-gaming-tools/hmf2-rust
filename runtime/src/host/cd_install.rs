@@ -1,14 +1,17 @@
-//! Installs FAKK 2 from its CD, as the CD's setup would, into `game` beside the
-//! port, so a player needs no Windows install first.
+//! Installs FAKK 2 from its CD, as the CD's setup would, into `<program>-game`
+//! beside the port, so a player needs no Windows install first.
 //!
 //! The CD's setup (`INSTALL/DATA1.HDR`, InstallShield 6) has the programs and the
 //! Miles files in its cabinets, and the big packs beside them: `INSTALL/FAKK/PAK0.PK3`,
 //! one `INSTALL/FAKK/<CODE>/PAK1.PK3` per language, and the two `.cfg` files. The
 //! Europe CD's cabinets hold the 1.02 programs the port was made from; the German
-//! CD's hold the 1.02 DLLs but another `fakk2.exe` (1,744,384 bytes). A program that
-//! isn't 1.02 comes from the patch the player adds instead: the UK patch 1.02
-//! (`hmf2uk102.zip`, its `HMF2_UK_102.exe`, or that unpacked), whose programs the
-//! port accepts. A patch also adds its `pak2.pk3` and `autoexec.cfg`, as it would.
+//! CD's hold the 1.02 DLLs but another `fakk2.exe` (1,744,384 bytes), and the US and
+//! Argentine CDs' hold 1.00. A CD of one language (those two and the Russian one) has
+//! its pack as `INSTALL/FAKK/PAK1.PK3`; the Russian CD also has a `PAK2.PK3`. A program
+//! that isn't 1.02 comes from the patch the player adds instead: the UK patch 1.02
+//! (`hmf2uk102.zip`) or the US one (`fakk2p2.zip`), as the zip, the program in it, or
+//! that unpacked; the port accepts both patches' programs. A patch also adds its
+//! `pak2.pk3` and `autoexec.cfg`, as it would.
 //!
 //! The CD can be an image, a drive or a folder (a mounted CD, or a copy). Nothing
 //! is written outside the target, and the target takes its name only when the
@@ -23,12 +26,18 @@ use std::path::{Path, PathBuf};
 /// Where players get the patch, shown in the launcher (user, 2026-11-28).
 pub const DOWNLOAD: &str = "patches-scrolls.de/patch/2005/7/25920";
 /// What the launcher asks for.
-pub const PATCH_NAME: &str = "patch 1.02 (hmf2uk102.zip)";
+pub const PATCH_NAME: &str = "UK or US patch 1.02 (hmf2uk102.zip or fakk2p2.zip)";
 
 /// The setup's tables, on the CD.
 const HEADER: &str = "INSTALL/DATA1.HDR";
-/// The packs beside the cabinets, and where they go.
-const BESIDE: [(&str, &str); 3] = [("INSTALL/FAKK/PAK0.PK3", "fakk/pak0.pk3"), ("INSTALL/FAKK/AUTOEXEC.CFG", "fakk/autoexec.cfg"), ("INSTALL/FAKK/DEFAULT.CFG", "fakk/default.cfg")];
+/// The files beside the cabinets, where they go, and whether every CD has them
+/// (the game writes a missing `.cfg`, and only the Russian CD has a `PAK2.PK3`).
+const BESIDE: [(&str, &str, bool); 4] = [
+    ("INSTALL/FAKK/PAK0.PK3", "fakk/pak0.pk3", true),
+    ("INSTALL/FAKK/PAK2.PK3", "fakk/pak2.pk3", false),
+    ("INSTALL/FAKK/AUTOEXEC.CFG", "fakk/autoexec.cfg", false),
+    ("INSTALL/FAKK/DEFAULT.CFG", "fakk/default.cfg", false),
+];
 /// The Miles files in the cabinets, which go to `snddrivers/` (the runtime answers
 /// Miles itself, but an install has them).
 const SOUND: [&str; 10] = ["Mss32.dll", "Mp3dec.asi", "Lowpass.flt", "Reverb3.flt", "Mssa3d.m3d", "Mssa3d2.m3d", "Mssdolby.m3d", "Msseax.m3d", "Msseax2.m3d", "Mssfast.m3d"];
@@ -138,7 +147,11 @@ impl Setup {
 
     /// The language codes on the CD, in `language_pack::LANGUAGES` order.
     pub fn languages(&self) -> Vec<&'static str> {
-        super::language_pack::LANGUAGES.iter().map(|(code, _)| *code).filter(|code| self.cd.find(&format!("INSTALL/FAKK/{code}/PAK1.PK3")).is_some()).collect()
+        self.packs().into_iter().map(|(code, _)| code).collect()
+    }
+
+    fn packs(&self) -> Vec<(&'static str, String)> {
+        super::language_pack::packs(|place| self.cd.find(place).map(|file| file.size))
     }
 }
 
@@ -186,7 +199,7 @@ pub struct Patch {
 /// Reads the patch: its zip, the program in that zip, the program alone, its
 /// unpacked `Disk1` folder, or that folder's `data1.hdr`.
 pub fn read_patch(game: &Game, path: &Path) -> Result<Patch, String> {
-    let not_it = || format!("This isn't the UK {PATCH_NAME}");
+    let not_it = || format!("This isn't the {PATCH_NAME}");
     let (header, cabinets) = patch_setup(path).map_err(|problem| problem.unwrap_or_else(not_it))?;
     let members = setup::members(&header).map_err(|problem| format!("The patch's setup can't be read: {problem}"))?;
     let cabinet = |member: &setup::Member| cabinets.get(member.volume.checked_sub(1)? as usize).filter(|bytes| !bytes.is_empty());
@@ -198,7 +211,7 @@ pub fn read_patch(game: &Game, path: &Path) -> Result<Patch, String> {
             return Err(format!("{}: it has no {name}", not_it()));
         }
         let accepted = copies.filter_map(|member| setup::read(member, cabinet(member)?).ok()).find(|data| module.accepts(&sha256(data)));
-        programs.push(accepted.ok_or_else(|| format!("The patch's {name} is a different version: the port needs the UK {PATCH_NAME}"))?);
+        programs.push(accepted.ok_or_else(|| format!("The patch's {name} is a different version: the port needs the {PATCH_NAME}"))?);
     }
     let mut others = Vec::new();
     for (name, place) in FROM_PATCH {
@@ -275,7 +288,9 @@ pub fn install_language(setup: &Setup, chosen: &str) -> Option<&'static str> {
 /// `target`, which mustn't exist. `progress` gets the bytes written so far and
 /// the total, and returns false to stop.
 pub fn install(game: &Game, setup: &Setup, patch: Option<&Patch>, language: &str, target: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), String> {
-    let code = install_language(setup, language).ok_or("The CD has no language pack (INSTALL/FAKK/<language>/PAK1.PK3)")?;
+    let no_pack = "The CD has no language pack (INSTALL/FAKK/PAK1.PK3, or one in a language folder)";
+    let code = install_language(setup, language).ok_or(no_pack)?;
+    let pack = setup.packs().into_iter().find(|(known, _)| *known == code).ok_or(no_pack)?.1;
     // Every file, as (where it goes, from the cabinets or the patch, or from the CD).
     let mut made: Vec<(String, Vec<u8>)> = Vec::new();
     for (index, module) in game.modules.iter().enumerate() {
@@ -294,11 +309,10 @@ pub fn install(game: &Game, setup: &Setup, patch: Option<&Patch>, language: &str
         }
     }
     let mut copied: Vec<(CdFile, String)> = Vec::new();
-    let pack = format!("INSTALL/FAKK/{code}/PAK1.PK3");
-    for (from, to) in BESIDE.iter().copied().chain([(pack.as_str(), "fakk/pak1.pk3")]) {
+    for (from, to, needed) in BESIDE.iter().copied().chain([(pack.as_str(), "fakk/pak1.pk3", true)]) {
         match setup.cd.find(from) {
             Some(file) => copied.push((file.clone(), to.to_string())),
-            None if from.ends_with(".CFG") => {} // Written by the game when missing.
+            None if !needed => {}
             None => return Err(format!("The CD has no {from}")),
         }
     }
@@ -309,7 +323,10 @@ pub fn install(game: &Game, setup: &Setup, patch: Option<&Patch>, language: &str
         made.push((to.to_string(), data.clone()));
     }
     let total = made.iter().map(|(_, data)| data.len() as u64).sum::<u64>() + copied.iter().map(|(file, _)| file.size).sum::<u64>();
-    let partial = target.with_extension("installing");
+    // Appended, not `with_extension`, which would cut a name at its last dot.
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".installing");
+    let partial = target.with_file_name(name);
     let failed = |error: std::io::Error| format!("The game couldn't be installed into {}: {error}", target.display());
     let _ = std::fs::remove_dir_all(&partial);
     let mut written = 0;
@@ -454,6 +471,25 @@ mod tests {
         assert_eq!(read(&target, "fakk/pak1.pk3"), b"english", "English unless chosen");
         assert_eq!(read(&target, "fakk/pak2.pk3"), b"fixes");
         assert_eq!(read(&target, "fakk/autoexec.cfg"), b"patched");
+        std::fs::remove_dir_all(&cd).unwrap();
+    }
+
+    #[test]
+    fn installs_a_cd_of_one_language() {
+        let game = game();
+        let cd = cd_with("one", EXE);
+        let fakk = cd.join("Install").join("fakk");
+        std::fs::remove_dir_all(fakk.join("enu")).unwrap();
+        std::fs::remove_dir_all(cd.join("Install").join("FAKK").join("DEU")).ok();
+        std::fs::write(fakk.join("pak1.pk3"), b"the only language").unwrap();
+        std::fs::write(fakk.join("pak2.pk3"), b"the CD's fixes").unwrap();
+        let setup = read_setup(&game, &cd).unwrap().unwrap();
+        assert_eq!(setup.languages(), ["OWN"]);
+        let target = cd.join("installed");
+        // A language chosen for another CD doesn't stop the install.
+        install(&game, &setup, None, "DEU", &target, &mut |_, _| true).unwrap();
+        assert_eq!(read(&target, "fakk/pak1.pk3"), b"the only language");
+        assert_eq!(read(&target, "fakk/pak2.pk3"), b"the CD's fixes");
         std::fs::remove_dir_all(&cd).unwrap();
     }
 

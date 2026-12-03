@@ -23,12 +23,14 @@ const EVENT_QUIT: u32 = 0x100;
 const EVENT_KEY_DOWN: u32 = 0x300;
 const EVENT_MOUSE_MOTION: u32 = 0x400;
 const EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401;
+const EVENT_MOUSE_WHEEL: u32 = 0x403;
 const EVENT_GAMEPAD_BUTTON_DOWN: u32 = 0x651;
 const EVENT_GAMEPAD_ADDED: u32 = 0x653;
 const EVENT_DROP_FILE: u32 = 0x1000;
 const KEY_RETURN: u32 = 13;
 const KEY_ESCAPE: u32 = 27;
 const KEY_SPACE: u32 = 32;
+const KEY_C: u32 = 'c' as u32;
 const KEY_RIGHT: u32 = 0x4000_004f;
 const KEY_LEFT: u32 = 0x4000_0050;
 const KEY_DOWN: u32 = 0x4000_0051;
@@ -188,7 +190,7 @@ fn shift_held() -> bool {
 
 /// Reads the hotkeys from the saved settings, for every start, the launcher's or not.
 pub fn load_hotkeys(game: &Game) {
-    let beside = read_beside_program();
+    let beside = read_beside_program(game);
     let Some(text) = beside.or_else(|| settings_path(game).and_then(|path| std::fs::read_to_string(path).ok())) else { return };
     for line in text.lines() {
         if let Some((key, value)) = line.split_once('=') {
@@ -197,7 +199,7 @@ pub fn load_hotkeys(game: &Game) {
     }
 }
 
-/// A step of the launcher in `recomp.log`, written at once in case the next one crashes.
+/// A step of the launcher in `<program>.log`, written at once in case the next one crashes.
 pub(crate) fn note(text: &str) {
     crate::runlog::line(&format!("launcher: {text}"));
 }
@@ -338,14 +340,14 @@ fn game_place(game: &Game, picked: &str) -> String {
     path.parent().map_or(picked.to_string(), |folder| folder.display().to_string())
 }
 
-/// Unpacks a chosen disc image into `game` beside the program, showing how far it is, and
-/// returns the game's folder there.
+/// Unpacks a chosen disc image beside the program, showing how far it is, and returns the
+/// game's folder there.
 fn unpack_image(sdl: &Sdl, game: &Game, image: &str) -> Result<String, String> {
     loader::unpack_image(game, std::path::Path::new(image), &mut progress_screen(sdl, game, "Unpacking the disc"))
 }
 
-/// Copies a game folder that can't be written to, such as a mounted disc, into `game` beside
-/// the program, showing how far it is.
+/// Copies a game folder that can't be written to, such as a mounted disc, beside the
+/// program, showing how far it is.
 fn copy_read_only(sdl: &Sdl, game: &Game, folder: &str) -> Result<String, String> {
     loader::copy_read_only(game, folder, &mut progress_screen(sdl, game, "Copying the game from the disc"))
 }
@@ -400,6 +402,7 @@ struct Sdl {
     pick_folder: unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void, *const *const c_char, c_int), *mut c_void, Pointer, *const c_char, bool),
     pick_file: unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void, *const *const c_char, c_int), *mut c_void, Pointer, *const c_void, c_int, *const c_char, bool),
     set_scale: unsafe extern "C" fn(Pointer, f32, f32) -> bool,
+    set_clipboard: unsafe extern "C" fn(*const c_char) -> bool,
     open_gamepad: unsafe extern "C" fn(u32) -> Pointer,
     delay: unsafe extern "C" fn(u32),
     destroy_renderer: unsafe extern "C" fn(Pointer),
@@ -463,6 +466,7 @@ impl Sdl {
                 pick_folder: symbol(library, "SDL_ShowOpenFolderDialog"),
                 pick_file: symbol(library, "SDL_ShowOpenFileDialog"),
                 set_scale: symbol(library, "SDL_SetRenderScale"),
+                set_clipboard: symbol(library, "SDL_SetClipboardText"),
                 open_gamepad: symbol(library, "SDL_OpenGamepad"),
                 delay: symbol(library, "SDL_Delay"),
                 destroy_renderer: symbol(library, "SDL_DestroyRenderer"),
@@ -931,13 +935,14 @@ impl Sdl {
 }
 
 /// The status of the game's CD, picked as the game (`loader::from_cd`), with the patch
-/// picked for it: `None` for a place that isn't the CD. Read once per place and patch,
-/// since it reads the CD's setup.
+/// picked for it: `None` for a place that isn't the CD. Read once per place, patch and
+/// place the port's files are kept (where an install is looked for), since it reads the
+/// CD's setup.
 fn cd_status(game: &Game, folder: &str, patch: &str) -> Option<(String, bool)> {
-    static KNOWN: Mutex<Option<(String, String, Option<(String, bool)>)>> = Mutex::new(None);
+    static KNOWN: Mutex<Option<(String, String, bool, Option<(String, bool)>)>> = Mutex::new(None);
     let mut known = KNOWN.lock().unwrap();
-    if let Some((place, with, status)) = known.as_ref() {
-        if place == folder && with == patch {
+    if let Some((place, with, home, status)) = known.as_ref() {
+        if place == folder && with == patch && *home == xdg_on() {
             return status.clone();
         }
     }
@@ -955,7 +960,7 @@ fn cd_status(game: &Game, folder: &str, patch: &str) -> Option<(String, bool)> {
             (CD_BAD_PATCH.to_string(), false)
         }
     });
-    *known = Some((folder.to_string(), patch.to_string(), status.clone()));
+    *known = Some((folder.to_string(), patch.to_string(), xdg_on(), status.clone()));
     status
 }
 
@@ -963,10 +968,10 @@ fn cd_status(game: &Game, folder: &str, patch: &str) -> Option<(String, bool)> {
 const CD_READY: &str = "CD found: installed at start";
 const CD_READY_PATCHED: &str = "CD + patch: installed at start";
 const CD_NEEDS_PATCH: &str = "CD found, needs patch 1.02";
-const CD_PROBLEM: &str = "CD can't be used: see recomp.log";
-const CD_BAD_PATCH: &str = "That file isn't the UK patch 1.02";
+const CD_PROBLEM: &str = "CD can't be used";
+const CD_BAD_PATCH: &str = "That file isn't patch 1.02 (UK/US)";
 /// The warning lines while the CD waits for the patch.
-const PATCH_WARNING: [&str; 2] = ["This CD needs the UK patch 1.02:", super::cd_install::DOWNLOAD];
+const PATCH_WARNING: [&str; 2] = ["Needs patch 1.02, UK or US. UK:", super::cd_install::DOWNLOAD];
 
 /// The warning lines for the game's CD: where to get the patch, while it's needed.
 fn cd_warning(status: &(String, bool)) -> Option<[String; 2]> {
@@ -986,7 +991,10 @@ fn folder_status(game: &Game, folder: &str, patch: &str) -> (String, bool) {
                 Some(name) => (format!("Found: {name}, disc image"), true),
                 None => ("Disc image found, unpacked at start".to_string(), true),
             },
-            Err(problem) => (problem, false),
+            Err(problem) => {
+                note(&format!("the disc image can't be used: {problem}"));
+                (IMAGE_PROBLEM.to_string(), false)
+            }
         };
     }
     match loader::check_files(game, folder) {
@@ -1003,13 +1011,251 @@ fn folder_status(game: &Game, folder: &str, patch: &str) -> (String, bool) {
             // A long list doesn't fit, and names a wrong folder better than any file does.
             let files = problem.split_once(": ").map_or(0, |(_, list)| list.split(", ").count());
             let short = match problem {
-                _ if files <= 2 => problem,
+                _ if files <= 2 && problem.len() <= LONGEST_TEXT => problem,
                 _ if problem.starts_with("Missing") => "Game files are missing",
                 _ => "Game files are from a different version",
             };
             (short.to_string(), false)
         }
     }
+}
+
+/// The folder row's line for a problem that takes the message page to tell.
+const IMAGE_PROBLEM: &str = "Disc image can't be used";
+const INSTALL_FAILED: &str = "Installing from the CD failed";
+const UNPACK_FAILED: &str = "Unpacking the disc failed";
+const COPY_FAILED: &str = "Copying from the disc failed";
+/// The folder page's hint while the game files can't be used.
+const PROBLEM_HINT: &str = "Start game shows the full message";
+
+/// Everything there is to say about game files that can't be used, which the folder row's
+/// one line only sums up. Read when it's shown, since it reads the disc again.
+fn problem_text(game: &Game, folder: &str, patch: &str) -> Option<String> {
+    let files = loader::check_files(game, folder).err()?;
+    if let Some(state) = loader::from_cd(game, folder, patch) {
+        return match state {
+            loader::FromCd::Problem(problem) => Some(format!("The CD can't be used:\n{problem}")),
+            loader::FromCd::BadPatch(problem) => Some(format!("The patch can't be used:\n{problem}")),
+            loader::FromCd::Ready { needs_patch: true } => Some(format!("This CD needs patch 1.02, UK or US. Add it with the row \"{PATCH_LABEL}\". The UK one:\n{}", super::cd_install::DOWNLOAD)),
+            _ => None,
+        };
+    }
+    let path = std::path::Path::new(folder);
+    if disc::is_image(path) {
+        return loader::check_image(game, path).err().map(|problem| format!("{folder}\n\n{problem}"));
+    }
+    Some(files)
+}
+
+/// A message broken into lines of at most `width` characters: at spaces, and a longer word,
+/// such as a path, after its last separator that fits.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.lines() {
+        let mut line: Vec<char> = Vec::new();
+        for word in paragraph.split_whitespace() {
+            let mut word: Vec<char> = word.chars().collect();
+            if !line.is_empty() && line.len() + 1 + word.len() > width {
+                lines.push(line.iter().collect());
+                line.clear();
+            }
+            while word.len() > width {
+                let cut = word[..width].iter().rposition(|c| matches!(c, '/' | '\\')).map_or(width, |at| at + 1);
+                lines.push(word[..cut].iter().collect());
+                word.drain(..cut);
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.extend(word);
+        }
+        lines.push(line.iter().collect());
+    }
+    lines
+}
+
+/// The message page's panel, and its text in the small font.
+const MESSAGE_PANEL: [f32; 4] = [MARGIN, 30.0, WIDTH - 2.0 * MARGIN, 174.0];
+const MESSAGE_TOP: f32 = 50.0;
+const MESSAGE_PITCH: f32 = 8.0;
+const MESSAGE_LINES: usize = 19;
+/// The page's two buttons, under the panel, and their places in `MESSAGE_BUTTONS`.
+const MESSAGE_BUTTONS: [[f32; 4]; 2] = [[54.0, 207.0, 144.0, 15.0], [206.0, 207.0, 60.0, 15.0]];
+const COPY: usize = 0;
+const BACK: usize = 1;
+const COPY_LABEL: &str = "Copy to clipboard";
+const COPIED_LABEL: &str = "Copied";
+const COPY_FAILED_LABEL: &str = "Copy failed";
+
+fn message_lines(text: &str) -> Vec<String> {
+    wrap(&format!("{}\n\nThis is also in {}.log.", text.trim_end(), program_name()), SMALL_LONGEST)
+}
+
+/// The page's button at a place on the screen.
+fn button_at(x: f32, y: f32) -> Option<usize> {
+    MESSAGE_BUTTONS.iter().position(|[left, top, width, height]| (*left..left + width).contains(&x) && (*top..top + height).contains(&y))
+}
+
+/// What *Copy to clipboard* puts there: the message with the game and version it's from,
+/// to be pasted into a report.
+fn report(game: &Game, title: &str, message: &str) -> String {
+    format!("{} {}: {title}\n\n{}\n", game.title, game.version, message.trim_end())
+}
+
+fn copy_message(sdl: &Sdl, game: &Game, title: &str, message: &str) -> bool {
+    let copied = CString::new(report(game, title, message).replace('\0', "")).is_ok_and(|text| unsafe { (sdl.set_clipboard)(text.as_ptr()) });
+    if copied {
+        note("message copied to the clipboard");
+    } else {
+        note(&format!("the message couldn't be copied: {}", sdl_error()));
+    }
+    copied
+}
+
+/// `copied` is how the last copy went, shown on its button.
+fn draw_message(sdl: &Sdl, game: &Game, title: &str, lines: &[String], first: usize, selected: usize, copied: Option<bool>) {
+    sdl.background();
+    sdl.header(&game.title.to_uppercase(), game.version);
+    sdl.panel(MESSAGE_PANEL, false);
+    let left = MARGIN + 4.0;
+    sdl.write(left, MESSAGE_PANEL[1] + 6.0, title, theme().bad);
+    for (index, line) in lines.iter().skip(first).take(MESSAGE_LINES).enumerate() {
+        sdl.write_small(left, MESSAGE_TOP + index as f32 * MESSAGE_PITCH, line, theme().text);
+    }
+    let copy = match copied {
+        None => COPY_LABEL,
+        Some(true) => COPIED_LABEL,
+        Some(false) => COPY_FAILED_LABEL,
+    };
+    for (index, label) in [copy, "Back"].into_iter().enumerate() {
+        let [x, y, width, height] = MESSAGE_BUTTONS[index];
+        sdl.panel(MESSAGE_BUTTONS[index], index == selected);
+        sdl.write(x + (width - label.len() as f32 * CHARACTER) / 2.0, y + (height - CHARACTER) / 2.0, label, theme().text);
+    }
+    let hint = if lines.len() > MESSAGE_LINES { "C or X: copy   Up/Down: more   Esc/B: back" } else { "C or X: copy   Esc/B: back" };
+    sdl.write_small((WIDTH - hint.len() as f32 * CHARACTER * SMALL) / 2.0, HEIGHT - 14.0, hint, theme().dim);
+    if !TAKING_PICTURE.load(std::sync::atomic::Ordering::Relaxed) {
+        unsafe { (sdl.present)(sdl.renderer) };
+    }
+}
+
+/// Shows a whole message, wrapped and scrolled, until the player leaves it. True when
+/// the window was closed instead.
+fn message_page(sdl: &Sdl, game: &Game, title: &str, message: &str) -> bool {
+    note(&format!("showing {title:?}: {message}"));
+    let lines = message_lines(message);
+    let last = lines.len().saturating_sub(MESSAGE_LINES) as i32;
+    let mut first = 0;
+    // Back is chosen, so that Enter or A leaves the page at once.
+    let mut selected = BACK;
+    let mut copied = None;
+    let mut event = Event([0; 128]);
+    loop {
+        while unsafe { (sdl.poll)(&mut event) } {
+            unsafe { (sdl.convert)(sdl.renderer, &mut event) };
+            let mut press = None;
+            let step = match event.u32_at(0) {
+                EVENT_QUIT => return true,
+                EVENT_KEY_DOWN => match event.u32_at(28) {
+                    KEY_UP => -1,
+                    KEY_DOWN => 1,
+                    KEY_LEFT => {
+                        selected = COPY;
+                        0
+                    }
+                    KEY_RIGHT => {
+                        selected = BACK;
+                        0
+                    }
+                    KEY_RETURN | KEY_SPACE => {
+                        press = Some(selected);
+                        0
+                    }
+                    KEY_C => {
+                        press = Some(COPY);
+                        0
+                    }
+                    KEY_ESCAPE => return false,
+                    _ => 0,
+                },
+                EVENT_GAMEPAD_ADDED => {
+                    unsafe { (sdl.open_gamepad)(event.u32_at(16)) };
+                    0
+                }
+                EVENT_GAMEPAD_BUTTON_DOWN => match event.0[20] {
+                    BUTTON_UP => -1,
+                    BUTTON_DOWN => 1,
+                    BUTTON_LEFT => {
+                        selected = COPY;
+                        0
+                    }
+                    BUTTON_RIGHT => {
+                        selected = BACK;
+                        0
+                    }
+                    BUTTON_SOUTH => {
+                        press = Some(selected);
+                        0
+                    }
+                    BUTTON_WEST => {
+                        press = Some(COPY);
+                        0
+                    }
+                    BUTTON_EAST | BUTTON_START => return false,
+                    _ => 0,
+                },
+                kind @ (EVENT_MOUSE_MOTION | EVENT_MOUSE_BUTTON_DOWN) => {
+                    if let Some(button) = button_at(event.f32_at(28), event.f32_at(32)) {
+                        selected = button;
+                        press = (kind == EVENT_MOUSE_BUTTON_DOWN).then_some(button);
+                    }
+                    0
+                }
+                // The wheel's y is at 28: up is positive.
+                EVENT_MOUSE_WHEEL if event.f32_at(28) > 0.0 => -3,
+                EVENT_MOUSE_WHEEL if event.f32_at(28) < 0.0 => 3,
+                // A file dropped here is taken as on the folder page.
+                EVENT_DROP_FILE => {
+                    take_drop(&event);
+                    return false;
+                }
+                _ => 0,
+            };
+            match press {
+                Some(BACK) => return false,
+                Some(_) => copied = Some(copy_message(sdl, game, title, message)),
+                None => {}
+            }
+            first = (first + step).clamp(0, last);
+        }
+        draw_message(sdl, game, title, &lines, first as usize, selected, copied);
+        unsafe { (sdl.delay)(FRAME_MILLISECONDS) };
+    }
+}
+
+/// Remembers a file or folder dropped onto the window.
+fn take_drop(event: &Event) {
+    let pointer = usize::from_le_bytes(event.0[40..48].try_into().unwrap()) as *const c_char;
+    if !pointer.is_null() {
+        let dropped = unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned();
+        *PICKED.lock().unwrap() = Some(dropped);
+    }
+}
+
+/// The name of the disc the Language row's choices come from, in two lines of the small
+/// font: beside the row's value there's room for a few characters of it. A name too long
+/// for the two lines loses its start.
+fn disc_lines(disc: &str) -> [String; 2] {
+    const BEFORE: &str = "Languages from ";
+    let name = std::path::Path::new(disc).file_name().map_or(disc.to_string(), |name| name.to_string_lossy().into_owned());
+    let text = format!("{BEFORE}{}", shorten_to(&name, 2 * SMALL_LONGEST - BEFORE.len()));
+    // Broken at the spaces if two lines do it that way, else where the first is full.
+    let mut lines = wrap(&text, SMALL_LONGEST);
+    if lines.len() > 2 {
+        lines = text.chars().collect::<Vec<_>>().chunks(SMALL_LONGEST).map(|line| line.iter().collect()).collect();
+    }
+    lines.resize(2, String::new());
+    [lines[0].clone(), lines[1].clone()]
 }
 
 /// Counts names in the game folder that another name in the same folder matches when case is
@@ -1193,13 +1439,32 @@ fn settings_beside_program() -> Option<std::path::PathBuf> {
 }
 
 /// The saved settings beside the program (or in the XDG settings folder): the program's own
-/// file, else the shared `settings.ini` of earlier builds when it's the launcher's.
-fn read_beside_program() -> Option<String> {
+/// file, else the `settings.ini` of earlier builds when it's the launcher's and this game's.
+fn read_beside_program(game: &Game) -> Option<String> {
     let path = settings_beside_program()?;
     std::fs::read_to_string(&path).ok().or_else(|| {
         let old = std::fs::read_to_string(path.with_file_name(OLD_SETTINGS_FILE)).ok()?;
-        old.starts_with(SETTINGS_HEADER).then_some(old)
+        // Every port's launcher wrote that name with that first line. The XDG folder is
+        // this game's own; beside the program, the game folder it names tells whose it is.
+        let ours = |folder: &str| xdg_on() || folder_status(game, folder, "").1;
+        (old.starts_with(SETTINGS_HEADER) && names_folder(&old, ours)).then_some(old)
     })
+}
+
+/// Whether saved settings name a game folder that `ours` takes.
+fn names_folder(settings: &str, ours: impl Fn(&str) -> bool) -> bool {
+    let folder = settings.lines().filter_map(|line| line.split_once('=')).find(|(key, _)| key.trim() == "folder");
+    folder.is_some_and(|(_, value)| !value.trim().is_empty() && ours(&saved_folder(value.trim())))
+}
+
+/// The game's place as a saved `folder=` means it. Earlier releases, such as Incubation's,
+/// wrote the same key, always a folder: a file there means the folder it's in.
+fn saved_folder(value: &str) -> String {
+    let path = std::path::Path::new(value);
+    match path.parent() {
+        Some(parent) if path.is_file() && !disc::is_image(path) => parent.display().to_string(),
+        _ => value.to_string(),
+    }
 }
 
 /// SDL's settings folder for the game, used when the program's folder can't be written, and
@@ -1228,20 +1493,12 @@ fn settings_path_for(title: &str) -> Option<std::path::PathBuf> {
 fn load(game: &Game, settings: &mut Settings, arguments_gave_folder: bool) {
     let arguments_gave_renderer = std::env::args().any(|argument| argument.starts_with("--renderer="));
     let arguments_gave_language = std::env::args().any(|argument| argument.starts_with("--language="));
-    let beside = read_beside_program();
+    let beside = read_beside_program(game);
     let Some(text) = beside.or_else(|| settings_path(game).and_then(|path| std::fs::read_to_string(path).ok())) else { return };
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         match key.trim() {
-            // Earlier releases, such as Incubation's, wrote the same key, always a folder. A
-            // file there means the folder it's in.
-            "folder" if !arguments_gave_folder && !value.trim().is_empty() => {
-                let path = std::path::Path::new(value.trim());
-                settings.folder = match path.parent() {
-                    Some(parent) if path.is_file() && !disc::is_image(path) => parent.display().to_string(),
-                    _ => value.trim().to_string(),
-                };
-            }
+            "folder" if !arguments_gave_folder && !value.trim().is_empty() => settings.folder = saved_folder(value.trim()),
             "scale" => settings.scale = value.trim().parse().unwrap_or(settings.scale).clamp(FIRST_SCALE, LAST_SCALE),
             "fullscreen" => settings.fullscreen = value.trim() == "1",
             "skip_launcher" => settings.skip_launcher = value.trim() == "1",
@@ -1489,6 +1746,14 @@ fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), wa
             }
         }
     }
+    // On the Language row, the disc its choices come from takes the hints' place.
+    let disc = (warning.is_none() && all.get(selected) == Some(&Row::LanguagePack) && !settings.language_disc.is_empty()).then(|| disc_lines(&settings.language_disc));
+    if let Some(disc) = &disc {
+        for (index, line) in disc.iter().enumerate() {
+            let x = (WIDTH - line.len() as f32 * CHARACTER * SMALL) / 2.0;
+            sdl.write_small(x, HEIGHT - 26.0 + index as f32 * 12.0, line, theme().value);
+        }
+    }
     // A warning takes the place of the two hint lines, which are the least needed.
     let lines = match warning {
         Some([first, second]) => [(first.as_str(), theme().warning), (second.as_str(), theme().warning)],
@@ -1503,10 +1768,11 @@ fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), wa
             } else {
                 "Drop a disc image or folder here"
             };
-            [(hint, theme().dim), (if advanced { "Arrows/d-pad, Enter/A, Esc to go back" } else { "Arrows/d-pad, Enter/A, Esc to quit" }, theme().dim)]
+            let keys = if advanced { "Arrows/d-pad, Enter/A, Esc to go back" } else if !status.1 { PROBLEM_HINT } else { "Arrows/d-pad, Enter/A, Esc to quit" };
+            [(hint, theme().dim), (keys, theme().dim)]
         }
     };
-    for (index, (text, colour)) in lines.iter().enumerate() {
+    for (index, (text, colour)) in lines.iter().enumerate().filter(|_| disc.is_none()) {
         sdl.write((WIDTH - text.len() as f32 * CHARACTER) / 2.0, HEIGHT - 26.0 + index as f32 * 12.0, text, *colour);
     }
     if !TAKING_PICTURE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1522,7 +1788,6 @@ static TAKING_PICTURE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// launcher:launcher"`), the launcher is drawn once and saved as NAME.png
 /// beside the run's other pictures, and the scripted run goes on without it.
 pub fn snapshot(game: &Game, settings: &Settings) {
-    const PIXELFORMAT_RGB24: u32 = 0x1710_1803;
     let Ok(script) = std::env::var("RECOMP_SCRIPT") else { return };
     let Some(name) = script.split_whitespace().find_map(|step| step.strip_prefix("launcher:")) else { return };
     // Printed first, so that a run without a window can test the checks.
@@ -1541,7 +1806,23 @@ pub fn snapshot(game: &Game, settings: &Settings) {
     let start = all.iter().position(|row| *row == Row::Start).unwrap_or(0);
     TAKING_PICTURE.store(true, std::sync::atomic::Ordering::Relaxed);
     draw(&sdl, game, settings, &status, &warning, start, false);
+    save_picture(&sdl, name);
+    if let Some(row) = all.iter().position(|row| *row == Row::LanguagePack).filter(|_| !settings.language_disc.is_empty()) {
+        draw(&sdl, game, settings, &status, &warning, row, false);
+        save_picture(&sdl, &format!("{name}-language"));
+    }
+    if let Some(message) = problem_text(game, &settings.folder, &settings.patch) {
+        println!("launcher message: {message}");
+        draw_message(&sdl, game, "Game files", &message_lines(&message), 0, BACK, None);
+        save_picture(&sdl, &format!("{name}-message"));
+    }
     TAKING_PICTURE.store(false, std::sync::atomic::Ordering::Relaxed);
+    sdl.close();
+}
+
+/// Saves what's drawn as NAME.png beside the run's other pictures.
+fn save_picture(sdl: &Sdl, name: &str) {
+    const PIXELFORMAT_RGB24: u32 = 0x1710_1803;
     unsafe {
         let read = (sdl.read_pixels)(sdl.renderer, std::ptr::null());
         let rgb = if read.is_null() { read } else { (sdl.convert_surface)(read, PIXELFORMAT_RGB24) };
@@ -1562,7 +1843,6 @@ pub fn snapshot(game: &Game, settings: &Settings) {
             (sdl.destroy_surface)(read);
         }
     }
-    sdl.close();
 }
 
 /// Whether the chosen renderer draws 3D at 640x480 whatever the resolution row says. Only Glide
@@ -1584,12 +1864,8 @@ fn value_text(game: &Game, row: Row, settings: &Settings) -> Option<String> {
         Row::Renderer => game.renderers.get(settings.renderer)?.1.to_string(),
         Row::Language => game.languages.get(settings.language)?.1.to_string(),
         Row::LanguagePack if settings.language_pack.is_empty() => "As installed".to_string(),
-        // With the disc it comes from, as the language disc row did.
-        Row::LanguagePack => {
-            let disc = std::path::Path::new(&settings.language_disc).file_name().map_or(String::new(), |name| name.to_string_lossy().into_owned());
-            let label = super::language_pack::label(&settings.language_pack);
-            if disc.is_empty() { label.to_string() } else { format!("{label} ({})", shorten_to(&disc, 12)) }
-        }
+        // The disc it comes from is named under the rows (`disc_lines`).
+        Row::LanguagePack => super::language_pack::label(&settings.language_pack).to_string(),
         Row::Switch(switch) => (if settings.switches[switch] { "On" } else { "Off" }).to_string(),
         Row::Mod(index) => game.mods[index].values.get(settings.mods[index])?.to_string(),
         Row::Files => (if settings.xdg { "Home (XDG)" } else { "Beside program" }).to_string(),
@@ -1809,11 +2085,14 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
     // Why a disc picked as the game was taken as the language disc. It goes before
     // the other warnings, until the next game files are picked.
     let mut disc_warning: Option<[String; 2]> = None;
+    // Why starting failed, with the row's line for it, until other files are picked.
+    let mut failure: Option<(&str, String)> = None;
     // Start is ready to press, unless the folder needs choosing first.
     let mut selected = if status.1 { start_of(&all) } else { 0 };
     let mut event = Event([0; 128]);
     let finished = loop {
         let mut result = None;
+        let mut show_problem = false;
         while unsafe { (sdl.poll)(&mut event) } {
             unsafe { (sdl.convert)(sdl.renderer, &mut event) };
             let action = match event.u32_at(0) {
@@ -1861,11 +2140,7 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                     }
                 }
                 EVENT_DROP_FILE => {
-                    let pointer = usize::from_le_bytes(event.0[40..48].try_into().unwrap()) as *const c_char;
-                    if !pointer.is_null() {
-                        let dropped = unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned();
-                        *PICKED.lock().unwrap() = Some(dropped);
-                    }
+                    take_drop(&event);
                     None
                 }
                 _ => None,
@@ -1890,7 +2165,26 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                 selected = (selected as i32 + movement).rem_euclid(all.len() as i32) as usize;
                 continue;
             }
-            let done = change(&sdl, game, all[selected], step, &mut settings, status.1);
+            // Start with files that can't be used says why.
+            if all[selected] == Row::Start && step == 0 && !status.1 {
+                show_problem = true;
+                break;
+            }
+            let row = all[selected];
+            let done = change(&sdl, game, row, step, &mut settings, status.1);
+            // Where files are kept holds from the moment it's picked, not only from the
+            // start: installing, unpacking and copying write there, and an install is
+            // looked for there. Saving takes it up.
+            if row == Row::Files {
+                save(game, &settings);
+                // The folders couldn't be made: the row says what's so.
+                settings.xdg = xdg_on();
+                status = folder_status(game, &settings.folder, &settings.patch);
+                note(&status.0);
+                failure = None;
+                all = rows(game, &settings, advanced);
+                selected = all.iter().position(|row| *row == Row::Files).unwrap_or(0);
+            }
             checked = loader::check_choices(game, &settings);
             if let Some(done) = done {
                 result = Some(done);
@@ -1932,6 +2226,8 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
             }
             status = folder_status(game, &settings.folder, &settings.patch);
             note(&status.0);
+            failure = None;
+            show_problem = !status.1 && status.0 != CD_NEEDS_PATCH;
             warning = folder_warning(&settings.folder);
             checked = loader::check_choices(game, &settings);
             // The folder's row is on the first page.
@@ -1944,6 +2240,8 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
             settings.patch = picked;
             status = folder_status(game, &settings.folder, &settings.patch);
             note(&status.0);
+            failure = None;
+            show_problem = !status.1 && status.0 != CD_NEEDS_PATCH;
             all = rows(game, &settings, advanced);
             selected = if status.1 { start_of(&all) } else { selected.min(all.len() - 1) };
         }
@@ -1962,7 +2260,9 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                 }
                 Err(problem) => {
                     note(&problem);
-                    status = (shorten(&problem), false);
+                    status = (INSTALL_FAILED.to_string(), false);
+                    failure = Some((INSTALL_FAILED, problem));
+                    show_problem = true;
                     selected = 0;
                     result = None;
                 }
@@ -1977,7 +2277,9 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                 Ok(folder) => settings.folder = folder,
                 Err(problem) => {
                     note(&problem);
-                    status = (problem, false);
+                    status = (UNPACK_FAILED.to_string(), false);
+                    failure = Some((UNPACK_FAILED, problem));
+                    show_problem = true;
                     selected = 0;
                     result = None;
                 }
@@ -1991,9 +2293,22 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
                 Ok(folder) => settings.folder = folder,
                 Err(problem) => {
                     note(&problem);
-                    status = (problem, false);
+                    status = (COPY_FAILED.to_string(), false);
+                    failure = Some((COPY_FAILED, problem));
+                    show_problem = true;
                     selected = 0;
                     result = None;
+                }
+            }
+        }
+        if show_problem && result.is_none() {
+            let message = match &failure {
+                Some((title, problem)) => Some((*title, problem.clone())),
+                None => problem_text(game, &settings.folder, &settings.patch).map(|problem| ("Game files", problem)),
+            };
+            if let Some((title, message)) = message {
+                if message_page(&sdl, game, title, &message) {
+                    result = Some(false);
                 }
             }
         }
@@ -2036,11 +2351,48 @@ mod tests {
     #[test]
     fn disc_and_patch_texts_fit_inside_the_box() {
         let fits = |line: &str| line.len() as f32 * CHARACTER <= RUST_BOX[2] - 2.0 * CHARACTER;
-        for line in OLD_DISC_WARNING.iter().chain(&PATCH_WARNING).chain(&[CD_READY, CD_READY_PATCHED, CD_NEEDS_PATCH, CD_PROBLEM, CD_BAD_PATCH]) {
+        let rows = [CD_READY, CD_READY_PATCHED, CD_NEEDS_PATCH, CD_PROBLEM, CD_BAD_PATCH, IMAGE_PROBLEM, INSTALL_FAILED, UNPACK_FAILED, COPY_FAILED, PROBLEM_HINT];
+        for line in OLD_DISC_WARNING.iter().chain(&PATCH_WARNING).chain(&rows) {
             assert!(fits(line), "{line:?}");
         }
         // The patch row's label and its action share one line, with a gap.
         assert!(fits(&format!("{PATCH_LABEL}  {PATCH_ACTION}")));
+    }
+
+    #[test]
+    fn a_disc_is_named_whole_when_it_fits_two_lines() {
+        let lines = disc_lines("/home/someone/Heavy Metal - F.A.K.K. 2 (Italy) (Covermount).iso");
+        assert_eq!(lines.join(" "), "Languages from Heavy Metal - F.A.K.K. 2 (Italy) (Covermount).iso");
+        assert!(lines.iter().all(|line| line.len() <= SMALL_LONGEST), "{lines:?}");
+        // A longer name keeps its end, and nothing is lost off the second line.
+        for name in ["x".repeat(200), "disc ".repeat(40) + "end.iso"] {
+            let lines = disc_lines(&name);
+            assert!(lines[1].ends_with(&name[name.len() - 7..]), "{lines:?}");
+            assert!(lines.iter().all(|line| line.len() <= SMALL_LONGEST), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn messages_wrap_without_losing_text() {
+        let message = "The CD can't be used:\nno file /home/someone/games/heavy metal/INSTALL/DATA1.HDR\n\nTry another.";
+        let lines = wrap(message, 20);
+        assert!(lines.iter().all(|line| line.chars().count() <= 20), "{lines:?}");
+        let without_space = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        assert_eq!(without_space(&lines.concat()), without_space(message));
+        // A long path breaks after a separator, and the empty line stays.
+        assert!(lines.contains(&"/home/someone/games/".to_string()), "{lines:?}");
+        assert!(lines.contains(&String::new()));
+        assert_eq!(wrap(&"x".repeat(45), 20).len(), 3);
+        // The message page's text stays inside its panel, and the buttons under it
+        // hold their labels and don't overlap.
+        assert!(MESSAGE_TOP + MESSAGE_LINES as f32 * MESSAGE_PITCH <= MESSAGE_PANEL[1] + MESSAGE_PANEL[3]);
+        for (button, labels) in [(COPY, [COPY_LABEL, COPIED_LABEL, COPY_FAILED_LABEL]), (BACK, ["Back"; 3])] {
+            let [x, y, width, height] = MESSAGE_BUTTONS[button];
+            assert!(y >= MESSAGE_PANEL[1] + MESSAGE_PANEL[3] && y + height <= HEIGHT - 14.0);
+            assert!(labels.iter().all(|label| label.len() as f32 * CHARACTER <= width));
+            assert_eq!(button_at(x + width / 2.0, y + height / 2.0), Some(button));
+        }
+        assert_eq!(button_at(WIDTH / 2.0, MESSAGE_TOP), None);
     }
 
     const FRAME_RATE: loader::ModRow = loader::ModRow { file: "frame_limiter", label: "Frame rate", values: &["Original", "30", "60"], default: 1, advanced: false, hidden: false };

@@ -201,6 +201,15 @@ pub fn advance(cpu: &mut Cpu) {
                     cpu.host.post((WM_LBUTTONUP, 0, position));
                 }
             }
+            // `mousedown:N` / `mouseup:N` (1 left, 2 middle, 3 right) and
+            // `mousemove:DX,DY`: real mouse events, as SDL delivers them.
+            "mousedown" | "mouseup" => {
+                crate::host::video::script_mouse(cpu, value.parse().unwrap_or(1), name == "mousedown", 0.0, 0.0);
+            }
+            "mousemove" => {
+                let (x, y) = value.split_once(',').unwrap_or((value, "0"));
+                crate::host::video::script_mouse(cpu, 0, false, x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+            }
             "key" => {
                 let code = value.parse().unwrap_or(0);
                 cpu.host.post((WM_KEYDOWN, code, 0));

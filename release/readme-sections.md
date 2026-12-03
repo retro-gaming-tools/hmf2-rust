@@ -6,22 +6,22 @@ The launcher opens before the game. Your choices are saved in `fakk2-rust.settin
 
 - **Game files**: where your copy of the game is. Click *Choose folder...* or press Enter to pick a folder, or drop a folder or disc image onto the window. The line below it says whether the game files were found and are the right version (patch 1.02), and whether they're an installed game or a CD.
 - **Choose a disc image or game file**: pick any file of the game, or a disc image of the CD.
-- **Add patch 1.02**: shown only for a CD whose program isn't 1.02 yet. Pick the UK patch (`hmf2uk102.zip`, the `HMF2_UK_102.exe` in it, or its unpacked `Disk1` folder).
+- **Add patch 1.02**: shown only for a CD whose program isn't 1.02 yet. Pick the UK patch (`hmf2uk102.zip`) or the US patch (`fakk2p2.zip`): the zip, the program in it (`HMF2_UK_102.exe`, `fakk2_102.exe`), or its unpacked `Disk1` folder.
 - **Display**: *Window* or *Fullscreen*.
-- **Language**: *As installed* keeps the language your copy has. With a CD chosen as the game files, its other language packs are offered too.
+- **Language**: *As installed* keeps the language your copy has. With a CD chosen as the game files, its language packs are offered too: *English*, *Deutsch*, *Francais*, *Espanol* or *Italiano* from a CD with several, *English* or *Russian* from a CD of one language (*CD's own* for one the port doesn't know). While the row is chosen, the lines at the bottom name the disc the languages come from.
 - **Field of view**: how wide the view is on a wide screen. *100 degrees* (the default), *90*, *95* or *105 degrees* cap the horizontal angle; *Full height* widens a wide screen by its whole aspect. A 4:3 screen always sees what the original showed.
 - **Left stick**: *Light push walks* (the default) makes a light push of the controller's left stick walk and a full push run, while the game's *Always run* is on. *Original* moves at one speed however far the stick is pushed, as in the original. See *Controller* below.
 - **Resolution**: *Screen* draws at the screen's size, or pick a fixed size (1280 x 720 up to 3840 x 2160, or the 4:3 sizes). The game's own Video menu also lists the wide sizes.
 - **Skip launcher next time**: *On* starts the game straight away from then on. `--launcher` on the command line, or Shift held while the port starts, brings the launcher back.
 - **Hotkeys...**: change the port's own keys (frame counter, fullscreen, HUD size) or controller buttons for them: choose a row, press the new key; Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back the keys below.
 - **Advanced settings...** (Linux) opens a second page, described below.
-- **Start game** and **Quit**.
+- **Start game** and **Quit**. When something is wrong with the game files, or installing, unpacking or copying fails, the whole message is shown on a page of its own (Up and Down or the wheel scroll a long one); *Start game* shows it again. *Copy to clipboard* on that page (or C, or X on a controller) copies the message with the version number, to paste into a report; on Linux, paste it before closing the launcher unless your desktop keeps a clipboard history.
 
 ### Advanced settings
 
 *Back* or Escape returns to the first page.
 
-- **Files kept**: where the port keeps its own files (settings, logs, the controller's binds), beside the program or in the usual Linux folders.
+- **Files kept**: where the port keeps its own files (settings, logs, the controller's binds, and an unpacked, installed or copied game), beside the program or in the usual Linux folders. A change counts at once and saves the settings; files already there aren't moved, and the running program's log stays where it was opened.
 
 The two lines at the bottom give hints, such as where more languages come from.
 
@@ -35,7 +35,7 @@ The port carries the programs of patch 1.02 and checks them by SHA-256:
 
 | Version | Program | SHA-256 | Where it comes from |
 |---|---|---|---|
-| patch 1.02 | `fakk2.exe` | `681bc51c` | an installed game patched to 1.02 (any language) |
+| patch 1.02 | `fakk2.exe` | `681bc51c` | an installed game patched to 1.02 (any language), the US patch `fakk2_102.exe`, the European and Russian CDs |
 | patch 1.02 | `fakk/gamex86.dll` | `f7f54f72` | the same |
 | patch 1.02 | `fakk/cgamex86.dll` | `0ba4dc3e` | the same |
 | UK patch 1.02 | `fakk2.exe` | `7e62194a` | the UK patch `HMF2_UK_102.exe` |
@@ -44,13 +44,20 @@ The port carries the programs of patch 1.02 and checks them by SHA-256:
 
 The UK patch's programs are the same build, rebuilt a month later. To see your files' values, run `sha256sum fakk2.exe` (Linux), `Get-FileHash fakk2.exe` (Windows PowerShell) or `certutil -hashfile fakk2.exe SHA256` (Windows Command Prompt) in the game's folder; `fakk2-rust.log` also lists each value the port checked.
 
-Versions 1.00 and 1.01 aren't supported: their programs differ. A CD that holds them works once the UK patch 1.02 is added (see *Starting*).
+Versions 1.00 and 1.01 aren't supported: their programs differ. A CD that holds them works once a 1.02 patch is added (see *Starting*).
+
+| CD | Languages | Needs a patch |
+|---|---|---|
+| European (also the Italian magazine cover CD) | English, German, French, Spanish, Italian | no |
+| German | German, English | yes, UK or US |
+| US, and the Argentine CD with the same files (version 1.00) | English | yes, UK or US |
+| Russian (Buka) | Russian | no |
 
 ## Starting
 
 Pick your installed game's folder (patched to 1.02), or any file in it, in the launcher, or drop the folder on the window.
 
-Or pick the CD: a drive, a disc image or the copied files. At *Start game* the port installs the game from it into `game` beside the program, as the original's setup would, with the language chosen in the *Language* row. The Europe CD already holds the 1.02 programs. A CD with an older program (such as the German one) needs the UK patch 1.02: add it with the *Add patch 1.02* row, which appears for such a CD, or with `--add-patch=FILE`. `--install-dir=DIR` installs somewhere else.
+Or pick the CD: a drive, a disc image or the copied files. At *Start game* the port installs the game from it into `fakk2-rust-game` beside the program (a `game` folder that an earlier version installed keeps being used), as the original's setup would, with the language chosen in the *Language* row. The European and Russian CDs already hold the 1.02 programs. A CD with another program (the German, US and Argentine ones) needs a 1.02 patch, the UK or the US one: add it with the *Add patch 1.02* row, which appears for such a CD, or with `--add-patch=FILE`. `--install-dir=DIR` installs somewhere else.
 
 ## What works
 
@@ -59,7 +66,7 @@ Or pick the CD: a drive, a disc image or the copied files. At *Start game* the p
 - Music and sound.
 - Keyboard and mouse, as in the original.
 - A controller, with gentle walking on the left stick.
-- Installing from the CD, with the UK patch 1.02 where needed.
+- Installing from the CD, with the UK or US patch 1.02 where needed.
 - The language packs on the CD.
 
 ### Controller

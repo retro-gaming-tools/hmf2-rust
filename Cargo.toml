@@ -1,6 +1,6 @@
 [package]
 name = "fakk2-rust"
-version = "0.5.1-beta"
+version = "0.5.2-beta"
 edition = "2021"
 
 [dependencies]

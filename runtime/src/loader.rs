@@ -96,39 +96,60 @@ pub(crate) fn check_image(game: &Game, image: &std::path::Path) -> Result<String
     Ok(root)
 }
 
-/// Where a disc image is unpacked: a folder named `game` beside the program (or in the
-/// XDG data folder, when the player chose it), which is also where a start without any
-/// path looks first.
-/// `--install-dir=DIR` puts it elsewhere, as Drakan's does (zones: a folder of their own each).
-pub(crate) fn unpack_target() -> std::path::PathBuf {
-    if let Some(folder) = std::env::args().find_map(|argument| argument.strip_prefix("--install-dir=").map(std::path::PathBuf::from)) {
-        return folder;
-    }
-    host::launcher::files_folder().unwrap_or_default().join("game")
+/// The game folder's name that every port knows: where earlier builds unpacked and
+/// installed, and where a player may put the game's files by hand.
+const PLAIN_FOLDER: &str = "game";
+
+/// The folder a port unpacks, copies or installs a disc into, `<program>-game`, so that
+/// ports whose programs are in one folder each keep their own.
+pub(crate) fn own_folder_name() -> String {
+    format!("{}-game", host::launcher::program_name())
 }
 
-/// Unpacks a disc image that `check_image` passed into `game` beside the program,
-/// unless that already holds the right files, and gives the game's folder in it.
-/// `progress` gets the bytes written so far and the total.
+/// Where a disc's files go under `base`, and whether they're there already: the port's own
+/// folder, or a `game` that `holds` them, which stays in use, with its saves.
+fn game_copy(base: &std::path::Path, holds: impl Fn(&std::path::Path) -> bool) -> (std::path::PathBuf, bool) {
+    let own = base.join(own_folder_name());
+    match [own.clone(), base.join(PLAIN_FOLDER)].into_iter().find(|folder| holds(folder)) {
+        Some(copy) => (copy, true),
+        None => (own, false),
+    }
+}
+
+/// `game_copy` beside the program (or in the XDG data folder, when the player chose it).
+/// `--install-dir=DIR` makes DIR the one place instead, as Drakan's does (zones: a folder
+/// of their own each).
+fn disc_place(holds: impl Fn(&std::path::Path) -> bool) -> (std::path::PathBuf, bool) {
+    match std::env::args().find_map(|argument| argument.strip_prefix("--install-dir=").map(std::path::PathBuf::from)) {
+        Some(folder) => {
+            let done = holds(&folder);
+            (folder, done)
+        }
+        None => game_copy(&host::launcher::files_folder().unwrap_or_default(), holds),
+    }
+}
+
+/// Unpacks a disc image that `check_image` passed beside the program (see `disc_place`),
+/// unless that's done, and gives the game's folder in it. `progress` gets the bytes
+/// written so far and the total.
 pub(crate) fn unpack_image(game: &Game, image: &std::path::Path, progress: &mut dyn FnMut(u64, u64)) -> Result<String, String> {
     let root = check_image(game, image)?;
-    let target = unpack_target();
-    let folder = target.join(root.trim_end_matches('/')).display().to_string();
-    if check_files(game, &folder).is_ok() {
-        return Ok(folder);
+    let inside = |target: &std::path::Path| target.join(root.trim_end_matches('/')).display().to_string();
+    let (target, done) = disc_place(|folder| check_files(game, &inside(folder)).is_ok());
+    if !done {
+        if target.exists() {
+            return Err(format!("{} is in the way: it holds other files. Move or delete it.", target.display()));
+        }
+        host::disc::unpack(image, &target, progress)?;
     }
-    if target.exists() {
-        return Err(format!("{} is in the way: it holds other files. Move or delete it.", target.display()));
-    }
-    host::disc::unpack(image, &target, progress)?;
-    Ok(folder)
+    Ok(inside(&target))
 }
 
 /// What starting from FAKK 2's CD (an image, a drive or a folder) needs: it's installed
-/// into `game` beside the program (`host::cd_install`), with the 1.02 patch for
+/// beside the program (`host::cd_install`, `disc_place`), with the 1.02 patch for
 /// programs the CD's setup doesn't have. `None` for a place that isn't the CD.
 pub(crate) enum FromCd {
-    /// `game` already holds a whole install: that folder.
+    /// A folder already holds a whole install: that folder.
     Installed(String),
     /// To install at start; whether the patch is still needed for it.
     Ready { needs_patch: bool },
@@ -143,10 +164,9 @@ pub(crate) fn from_cd(game: &Game, place: &str, patch: &str) -> Option<FromCd> {
         Ok(setup) => setup,
         Err(problem) => return Some(FromCd::Problem(problem)),
     };
-    let target = unpack_target();
-    let installed = target.display().to_string();
-    if check_files(game, &installed).is_ok() {
-        return Some(FromCd::Installed(installed));
+    let (target, done) = disc_place(|folder| check_files(game, &folder.display().to_string()).is_ok());
+    if done {
+        return Some(FromCd::Installed(target.display().to_string()));
     }
     if target.exists() {
         return Some(FromCd::Problem(format!("{} is in the way: it holds other files. Move or delete it.", target.display())));
@@ -163,9 +183,9 @@ pub(crate) fn from_cd(game: &Game, place: &str, patch: &str) -> Option<FromCd> {
 /// it's in. `language` picks the pack installed as `fakk/pak1.pk3`.
 pub(crate) fn install_from_cd(game: &Game, place: &str, patch: &str, language: &str, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<String, String> {
     let setup = host::cd_install::read_setup(game, std::path::Path::new(place)).ok_or_else(|| format!("{place} isn't the game's CD"))??;
-    let target = unpack_target();
+    let (target, done) = disc_place(|folder| check_files(game, &folder.display().to_string()).is_ok());
     let installed = target.display().to_string();
-    if check_files(game, &installed).is_ok() {
+    if done {
         return Ok(installed);
     }
     if target.exists() {
@@ -201,21 +221,21 @@ pub(crate) fn disc_drive(folder: &std::path::Path) -> Option<std::path::PathBuf>
     (folder.is_dir() && !host::disc::is_writable(folder)).then(|| host::disc::drive_of(folder)).flatten()
 }
 
-/// A game folder that can't be written to, such as a mounted CD or DVD, is copied into
-/// `game` beside the program, since the game writes its saves and settings beside its
+/// A game folder that can't be written to, such as a mounted CD or DVD, is copied beside
+/// the program (see `disc_place`), since the game writes its saves and settings beside its
 /// files. Gives the folder to use: the copy, or `folder` itself when it's writable.
 pub(crate) fn copy_read_only(game: &Game, folder: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<String, String> {
     let path = std::path::Path::new(folder);
     if !path.is_dir() || host::disc::is_writable(path) {
         return Ok(folder.to_string());
     }
-    let target = unpack_target();
+    let (target, done) = disc_place(|copy| check_files(game, &copy.display().to_string()).is_ok());
     let copy = target.display().to_string();
-    if check_files(game, &copy).is_ok() {
+    if done {
         return Ok(copy);
     }
     if target.exists() {
-        return Err(format!("{} can't be written to, and {} is in the way of a copy: it holds other files. Move or delete it.", folder, target.display()));
+        return Err(format!("{folder} can't be written to, and {copy} is in the way of a copy: it holds other files. Move or delete it."));
     }
     host::disc::copy_folder(path, &target, progress)?;
     Ok(copy)
@@ -257,13 +277,12 @@ pub struct Game {
 }
 
 /// A program with no console would otherwise end without a word, so a crash
-/// goes into `recomp.log` (and `recomp-crash.log` here, as before) and tells the player.
+/// goes into `<program>.log` and tells the player.
 fn report_crashes(title: &'static str) {
     std::panic::set_hook(Box::new(move |information| {
         let text = format!("{title} stopped with an error:\n\n{information}");
         let backtrace = std::backtrace::Backtrace::force_capture();
         crate::runlog::line(&format!("\n{text}\n\nbacktrace:\n{backtrace}"));
-        let _ = std::fs::write("recomp-crash.log", &text);
         let text = match crate::runlog::path() {
             Some(path) => format!("{text}\n\nPlease send this file with your report:\n{}", path.display()),
             None => text,
@@ -278,20 +297,23 @@ fn report_crashes(title: &'static str) {
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod folder_tests;
 
-/// Without a path, the game folder is `game` here or beside the program, or else
-/// this folder or the program's own, for a build copied in with the game's files.
+/// Without a path, the game folder is `<program>-game` or `game` here or beside the
+/// program, or else this folder or the program's own, for a build copied in with the game's
+/// files.
 pub(crate) fn default_folder(game: &Game) -> String {
     let program = std::env::current_exe().ok().and_then(|path| Some(path.parent()?.to_path_buf()));
-    let mut places = vec![std::path::PathBuf::from("game")];
-    places.extend(program.iter().map(|folder| folder.join("game")));
     // With the XDG folders chosen, an unpacked disc is in the data folder.
-    places.extend(host::launcher::files_folder().map(|folder| folder.join("game")));
+    let bases = [Some(std::path::PathBuf::new()), program.clone(), host::launcher::files_folder()];
+    let own = own_folder_name();
+    let mut places: Vec<std::path::PathBuf> = bases.into_iter().flatten().flat_map(|base| [base.join(&own), base.join(PLAIN_FOLDER)]).collect();
     places.push(std::path::PathBuf::from("."));
     places.extend(program);
     let first_file = game.modules[0].file;
     let found = places.iter().map(|place| place.to_string_lossy().to_string()).find(|place| find_file(place, first_file).is_some());
-    found.unwrap_or_else(|| "game".to_string())
+    found.unwrap_or(own)
 }
 
 /// Checks the files the code was recompiled from, before anything starts.
@@ -323,8 +345,10 @@ pub(crate) fn check_files(game: &Game, folder: &str) -> Result<(), String> {
         text.push_str(&format!("\nFrom a different version: {}\n", different.join(", ")));
     }
     text.push_str(&format!(
-        "\n{} needs {}.\n\nPut this program in the game's folder, or put the game's files in a folder named game beside it, or start it with the folder as its argument.",
-        game.title, game.needs
+        "\n{} needs {}.\n\nPut this program in the game's folder, or put the game's files in a folder named {} beside it, or start it with the folder as its argument.",
+        game.title,
+        game.needs,
+        own_folder_name()
     ));
     Err(text)
 }

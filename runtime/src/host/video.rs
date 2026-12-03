@@ -1159,6 +1159,37 @@ fn mouse_keys(buttons: u32) -> u32 {
     keys
 }
 
+/// The mouse buttons every mouse message reports as held: the mouse's own, and
+/// the left one while the controller's South is clicking in a menu. Every
+/// sender of a mouse message needs this, since the engine releases whatever the
+/// message leaves out.
+pub fn held_keys(cpu: &Cpu) -> u32 {
+    let mouse = cpu.host.video.as_ref().map_or(0, |video| mouse_keys(video.buttons));
+    mouse | if cpu.host.pad.clicking { MK_LBUTTON } else { 0 }
+}
+
+/// For the script steps: a mouse event as SDL would deliver it, through the
+/// same code as a real one. `button` 1-3 presses or releases that button; 0
+/// moves the pointer by (dx, dy) window pixels.
+pub(crate) fn script_mouse(cpu: &mut Cpu, button: u8, down: bool, dx: f32, dy: f32) {
+    if cpu.host.video.is_none() {
+        return;
+    }
+    let mut event = Event([0; 128]);
+    let kind = if button == 0 {
+        EVENT_MOUSE_MOTION
+    } else if down {
+        EVENT_MOUSE_BUTTON_DOWN
+    } else {
+        EVENT_MOUSE_BUTTON_UP
+    };
+    event.0[0..4].copy_from_slice(&kind.to_le_bytes());
+    event.0[24] = button;
+    event.set_f32(36, dx);
+    event.set_f32(40, dy);
+    handle_event(cpu, &event);
+}
+
 pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
     match event.u32_at(0) {
         EVENT_QUIT => std::process::exit(0),
@@ -1185,7 +1216,12 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
                 (event.f32_at(28).clamp(0.0, 639.0) as u32, event.f32_at(32).clamp(0.0, 479.0) as u32)
             };
             cpu.host.pointer = (x, y);
-            cpu.host.post((WM_MOUSEMOVE, 0, x | (y << 16)));
+            // The engine reads the held buttons from every mouse message,
+            // moves included: a move with none held releases them all, so
+            // a held attack ended with the first pixel of movement
+            // (hmf2-rust issue 2).
+            let held = held_keys(cpu);
+            cpu.host.post((WM_MOUSEMOVE, held, x | (y << 16)));
         }
         kind @ (EVENT_MOUSE_BUTTON_DOWN | EVENT_MOUSE_BUTTON_UP) => {
             let down = kind == EVENT_MOUSE_BUTTON_DOWN;
@@ -1197,9 +1233,10 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
             // wParam holds every button still down, as Windows gives it: the
             // engine compares it with the buttons it saw last, so a release
             // of one mustn't read as a release of all.
-            let held = mouse_keys(video.buttons);
-            match event.0[24] {
-                1 => cpu.host.post((if down { WM_LBUTTONDOWN } else { WM_LBUTTONUP }, held, position)),
+            let button = event.0[24];
+            let held = held_keys(cpu);
+            match button {
+                1 =>cpu.host.post((if down { WM_LBUTTONDOWN } else { WM_LBUTTONUP }, held, position)),
                 2 => cpu.host.post((if down { WM_MBUTTONDOWN } else { WM_MBUTTONUP }, held, position)),
                 3 => cpu.host.post((if down { WM_RBUTTONDOWN } else { WM_RBUTTONUP }, held, position)),
                 _ => {}
@@ -1213,7 +1250,7 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
             video.wheel = travel - notches * WHEEL_DELTA;
             if notches != 0.0 {
                 let delta = (notches * WHEEL_DELTA) as i32 as u32 & 0xffff;
-                let held = mouse_keys(video.buttons);
+                let held = held_keys(cpu);
                 let (x, y) = cpu.host.pointer;
                 cpu.host.post((WM_MOUSEWHEEL, delta << 16 | held, x | (y << 16)));
             }

@@ -142,12 +142,27 @@ fn follow_f8(cpu: &mut Cpu) {
     super::show_note(cpu, &format!("HUD size {} (F8)", HUD_SIZES[chosen].0));
 }
 
+/// The boss bar's height: the one HUD menu the game centres up and down, at the
+/// left edge (`ui/bosshud.urc`, 128x32, `align left centery`).
+const BOSS_BAR_HEIGHT: i32 = 32;
+
+/// Whether a HUD rectangle is a part of the boss bar: at the left, and inside
+/// the band of the bar's height about the screen's middle. Its frame fills the
+/// band, its fill the lower half.
+fn in_boss_bar(frame: (i32, i32), (x, y, width, height): (i32, i32, i32, i32)) -> bool {
+    // In halves of a pixel, with one to spare for a frame of odd height.
+    let near = |edge: i32| (2 * edge - frame.1).abs() <= BOSS_BAR_HEIGHT + 1;
+    x + width <= frame.0 / 3 && near(y) && near(y + height)
+}
+
 /// Where a HUD rectangle goes, drawn `factor` times larger. In play the engine
 /// draws each HUD piece in its own viewport and scissor, in frame pixels, so
 /// at a large frame the HUD is small. Each is scaled about the edge or the
-/// middle its centre lies nearest to (by thirds), so corner pieces stay in
-/// their corners. None for the whole frame and for rectangles covering half
-/// of it or more (the 3D view, the console), and when there's nothing to do.
+/// middle its centre lies nearest to across (by thirds), and about the top or
+/// bottom edge up and down, so corner pieces stay in their corners; the boss
+/// bar's parts about the middle. None for the whole frame and for rectangles
+/// covering half of it or more (the 3D view, the console), and when there's
+/// nothing to do.
 pub fn hud_rect(frame: (i32, i32), rect: (i32, i32, i32, i32), factor: f64) -> Option<(i32, i32, i32, i32)> {
     let (x, y, width, height) = rect;
     if factor <= 1.0 || width * 2 >= frame.0 || height * 2 >= frame.1 {
@@ -155,11 +170,15 @@ pub fn hud_rect(frame: (i32, i32), rect: (i32, i32, i32, i32), factor: f64) -> O
     }
     // Across, by thirds (left, middle, right); up and down by halves, so the
     // weapon column, which reaches past the top third at 16:10 (Steam Deck,
-    // 1280x800), grows from the top edge as one piece.
+    // 1280x800), grows from the top edge as one piece. The boss bar sits on
+    // the middle line: by halves its frame and fill would part.
+    let centred = in_boss_bar(frame, rect);
     let place = |start: i32, size: i32, extent: i32, thirds: bool| {
         let centre = start as f64 + size as f64 / 2.0;
         let extent = extent as f64;
-        let pivot = if !thirds {
+        let pivot = if !thirds && centred {
+            extent / 2.0
+        } else if !thirds {
             if centre < extent / 2.0 { 0.0 } else { extent }
         } else if centre < extent / 3.0 {
             0.0
@@ -560,6 +579,23 @@ mod tests {
         assert_eq!(hud_rect((1920, 1080), (0, 0, 1920, 1080), 1.5), None);
         assert_eq!(hud_rect((1920, 1080), (25, 515, 1870, 540), 1.5), None);
         assert_eq!(hud_rect((1920, 1080), (0, 952, 128, 128), 1.0), None);
+    }
+
+    #[test]
+    fn the_boss_bar_stays_whole_in_the_middle() {
+        // At 1280x800, 5/3 times: the frame (128x32, centred) and its fill (the
+        // lower half, as wide as the boss's health) keep one bottom edge, and the
+        // bar stays on the middle line.
+        let factor = 800.0 / 480.0;
+        assert_eq!(hud_rect((1280, 800), (0, 384, 128, 32), factor), Some((0, 373, 213, 54)));
+        assert_eq!(hud_rect((1280, 800), (0, 384, 128, 16), factor), Some((0, 373, 213, 27)));
+        assert_eq!(hud_rect((1280, 800), (0, 384, 40, 16), factor), Some((0, 373, 67, 27)));
+        // A frame of odd height, where the game's centring rounds.
+        assert!(super::in_boss_bar((1280, 721), (0, 344, 128, 32)));
+        // A weapon slot on the right near the middle line is no part of it, nor
+        // is a taller piece on the left.
+        assert!(!super::in_boss_bar((1280, 800), (1216, 384, 64, 16)));
+        assert!(!super::in_boss_bar((1280, 800), (0, 368, 128, 64)));
     }
 
     #[test]

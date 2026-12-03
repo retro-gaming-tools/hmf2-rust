@@ -22,7 +22,6 @@ const WM_KEYUP: u32 = 0x101;
 const WM_MOUSEMOVE: u32 = 0x200;
 const WM_LBUTTONDOWN: u32 = 0x201;
 const WM_LBUTTONUP: u32 = 0x202;
-const MK_LBUTTON: u32 = 1;
 const VK_ESCAPE: u32 = 0x1b;
 /// Escape's lParam: scan code 1, as the engine reads keys.
 const ESCAPE_SCANCODE: u32 = 41;
@@ -118,7 +117,7 @@ pub struct Pad {
     /// Fractions of a pixel carried over, so slow movement still moves.
     leftover: [f32; 2],
     /// Whether South holds the menu's mouse button.
-    clicking: bool,
+    pub clicking: bool,
 }
 
 impl Default for Pad {
@@ -198,8 +197,9 @@ pub fn removed(cpu: &mut Cpu) {
     let clicking = cpu.host.pad.clicking;
     cpu.host.pad = Pad::default();
     if clicking {
+        let held = video::held_keys(cpu);
         let (x, y) = cpu.host.pointer;
-        cpu.host.post((WM_LBUTTONUP, 0, x | (y << 16)));
+        cpu.host.post((WM_LBUTTONUP, held, x | (y << 16)));
     }
 }
 
@@ -225,7 +225,7 @@ pub fn advance(cpu: &mut Cpu) {
     if whole == [0, 0] {
         return;
     }
-    let held = if pad.clicking { MK_LBUTTON } else { 0 };
+    let held = video::held_keys(cpu);
     let (x, y) = cpu.host.pointer;
     let x = (x as i32 + whole[0]).clamp(0, SCREEN_RIGHT) as u32;
     let y = (y as i32 + whole[1]).clamp(0, SCREEN_BOTTOM) as u32;
@@ -251,8 +251,9 @@ pub fn set_button(cpu: &mut Cpu, button: u8, down: bool) {
     // if the menu closed meanwhile.
     if button == BUTTON_SOUTH && (menu && down || cpu.host.pad.clicking && !down) {
         cpu.host.pad.clicking = down;
+        let held = video::held_keys(cpu);
         let (x, y) = cpu.host.pointer;
-        let (message, held) = if down { (WM_LBUTTONDOWN, MK_LBUTTON) } else { (WM_LBUTTONUP, 0) };
+        let message = if down { WM_LBUTTONDOWN } else { WM_LBUTTONUP };
         cpu.host.post((message, held, x | (y << 16)));
     }
 }
