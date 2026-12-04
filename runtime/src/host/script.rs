@@ -201,8 +201,10 @@ pub fn advance(cpu: &mut Cpu) {
                     cpu.host.post((WM_LBUTTONUP, 0, position));
                 }
             }
-            // `mousedown:N` / `mouseup:N` (1 left, 2 middle, 3 right) and
-            // `mousemove:DX,DY`: real mouse events, as SDL delivers them.
+            // `mousedown:N` / `mouseup:N` (1 left, 2 middle, 3 right),
+            // `mousemove:DX,DY` and `wheel:NOTCHES` (positive away from the
+            // player): real mouse events, as SDL delivers them.
+            "wheel" => crate::host::video::script_wheel(cpu, value.parse().unwrap_or(1.0)),
             "mousedown" | "mouseup" => {
                 crate::host::video::script_mouse(cpu, value.parse().unwrap_or(1), name == "mousedown", 0.0, 0.0);
             }

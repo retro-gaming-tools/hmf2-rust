@@ -13,6 +13,7 @@ mod dialog;
 
 const INIT_VIDEO: u32 = 0x20;
 const INIT_GAMEPAD: u32 = 0x2000;
+const WINDOW_FULLSCREEN: u64 = 0x1;
 const WINDOW_OPENGL: u64 = 0x2;
 const WINDOW_RESIZABLE: u64 = 0x20;
 const GL_CONTEXT_MAJOR_VERSION: c_int = 17;
@@ -279,6 +280,9 @@ pub struct Video {
     poll_event: unsafe extern "C" fn(*mut Event) -> bool,
     convert_coordinates: unsafe extern "C" fn(Pointer, *mut Event) -> bool,
     set_fullscreen: unsafe extern "C" fn(Pointer, bool) -> bool,
+    /// What a key gives on the player's layout with the modifiers held
+    /// (SDL_GetKeyFromScancode; its scancode and key-event arguments).
+    key_from_scancode: unsafe extern "C" fn(c_int, u16, bool) -> u32,
     open_gamepad: unsafe extern "C" fn(u32) -> Pointer,
     set_blend: unsafe extern "C" fn(Pointer, u32) -> bool,
     set_color: unsafe extern "C" fn(Pointer, u8, u8, u8, u8) -> bool,
@@ -324,6 +328,11 @@ impl Video {
             let choice = std::env::var("RECOMP_GLIDE").unwrap_or_default();
             let mut window = std::ptr::null_mut();
             let mut screen = None;
+            // The launcher, or --fullscreen, can ask for fullscreen. The window is made that
+            // way: switched afterwards, it shows as a window, off to one side, until the
+            // game first reads its events (Incubation; user, 2026-12-04).
+            let fullscreen = std::env::var_os("RECOMP_FULLSCREEN").is_some_and(|value| value == "1");
+            let flags = WINDOW_RESIZABLE | if fullscreen { WINDOW_FULLSCREEN } else { 0 };
             if choice != "cpu" {
                 let set_attribute: unsafe extern "C" fn(c_int, c_int) -> bool = symbol(library, "SDL_GL_SetAttribute");
                 let destroy_window: unsafe extern "C" fn(Pointer) = symbol(library, "SDL_DestroyWindow");
@@ -332,7 +341,7 @@ impl Video {
                 set_attribute(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_COMPATIBILITY);
                 set_attribute(GL_DEPTH_SIZE, 24);
                 set_attribute(GL_STENCIL_SIZE, 8);
-                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, WINDOW_RESIZABLE | WINDOW_OPENGL);
+                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, flags | WINDOW_OPENGL);
                 if !window.is_null() {
                     // The game has no other renderer, so software OpenGL will do.
                     let _ = choice;
@@ -344,7 +353,7 @@ impl Video {
                 }
             }
             if window.is_null() {
-                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, WINDOW_RESIZABLE);
+                window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, flags);
             }
             if window.is_null() {
                 return None;
@@ -375,12 +384,12 @@ impl Video {
             };
             hide_cursor();
             let set_fullscreen: unsafe extern "C" fn(Pointer, bool) -> bool = symbol(library, "SDL_SetWindowFullscreen");
-            // The launcher, or --fullscreen, can ask for it.
-            let fullscreen = std::env::var_os("RECOMP_FULLSCREEN").is_some_and(|value| value == "1");
             if fullscreen {
-                set_fullscreen(window, true);
+                // Wait until the system has made it so.
+                let sync: unsafe extern "C" fn(Pointer) -> bool = symbol(library, "SDL_SyncWindow");
+                sync(window);
             }
-            Some(Video {
+            let mut video = Video {
                 window,
                 renderer,
                 texture,
@@ -412,6 +421,7 @@ impl Video {
                 poll_event: symbol(library, "SDL_PollEvent"),
                 convert_coordinates: symbol(library, "SDL_ConvertEventToRenderCoordinates"),
                 set_fullscreen,
+                key_from_scancode: symbol(library, "SDL_GetKeyFromScancode"),
                 open_gamepad: symbol(library, "SDL_OpenGamepad"),
                 set_blend: symbol(library, "SDL_SetRenderDrawBlendMode"),
                 set_color: symbol(library, "SDL_SetRenderDrawColor"),
@@ -422,7 +432,18 @@ impl Video {
                 show_cursor: symbol(library, "SDL_ShowCursor"),
                 hide_cursor: symbol(library, "SDL_HideCursor"),
                 set_window_size: symbol(library, "SDL_SetWindowSize"),
-            })
+            };
+            if fullscreen {
+                // With OpenGL on Wayland the buffer being drawn to can still have the size the
+                // window was made with while the window already reports the screen's: the next
+                // swap brings the new one. A first picture shown with that buffer is placed for
+                // the screen in the old size and stretched (Incubation's opening logo; user,
+                // 2026-12-04). So two black pictures go first.
+                for _ in 0..2 {
+                    video.present_gl(Picture::Last, false);
+                }
+            }
+            Some(video)
         }
     }
 }
@@ -1057,6 +1078,32 @@ pub fn ask(cpu: &mut Cpu, title: &str, text: &str, yes: &str, no: &str) -> bool 
     dialog::run(cpu, title, text, yes, no)
 }
 
+/// The character Windows sends (WM_CHAR) for a key's press: `key` is its SDL
+/// code without modifiers, `modified` the one with those held.
+fn typed_character(key: u32, modified: u32) -> Option<u32> {
+    // Windows sends a character for Enter, Backspace, Tab and Escape too, and
+    // text fields such as a save's name wait for it.
+    if matches!(key, 8 | 9 | 13 | 27) {
+        Some(key)
+    } else {
+        (32..127).contains(&modified).then_some(modified)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn what_is_typed_follows_the_modifiers() {
+    let character = |key: char, modified: char| typed_character(key as u32, modified as u32).and_then(char::from_u32);
+    assert_eq!(character('-', '_'), Some('_'));
+    assert_eq!(character('a', 'A'), Some('A'));
+    // German: AltGr on the key of the sharp s gives a backslash.
+    assert_eq!(character('ß', '\\'), Some('\\'));
+    // Shift on the key left of 1 gives a degree sign, which isn't passed on.
+    assert_eq!(character('^', '°'), None);
+    assert_eq!(character('\r', '\r'), Some('\r'));
+    assert_eq!(typed_character(0x4000_004f, 0x4000_004f), None);
+}
+
 /// Windows virtual-key codes for the SDL keys the game cares about.
 fn virtual_key(key: u32) -> Option<u32> {
     const SCANCODE_MASK: u32 = 0x4000_0000;
@@ -1190,6 +1237,18 @@ pub(crate) fn script_mouse(cpu: &mut Cpu, button: u8, down: bool, dx: f32, dy: f
     handle_event(cpu, &event);
 }
 
+/// For the script's `wheel` step: the wheel turned by `notches`, positive away
+/// from the player.
+pub(crate) fn script_wheel(cpu: &mut Cpu, notches: f32) {
+    if cpu.host.video.is_none() {
+        return;
+    }
+    let mut event = Event([0; 128]);
+    event.0[0..4].copy_from_slice(&EVENT_MOUSE_WHEEL.to_le_bytes());
+    event.set_f32(28, notches);
+    handle_event(cpu, &event);
+}
+
 pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
     match event.u32_at(0) {
         EVENT_QUIT => std::process::exit(0),
@@ -1288,10 +1347,14 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
                 // Windows sets bit 31 on a key's release (and 30, it was down).
                 let lparam = lparam.unwrap_or(0) | 1 | if down { 0 } else { 0xc000_0000 };
                 cpu.host.post((if down { WM_KEYDOWN } else { WM_KEYUP }, code.unwrap_or(0), lparam));
-                // Windows sends a character for Enter, Backspace, Tab and Escape
-                // too, and text fields such as a save's name wait for it.
-                if down && ((32..127).contains(&key) || matches!(key, 8 | 9 | 13 | 27)) {
-                    cpu.host.post((WM_CHAR, key, 0));
+                if down {
+                    // The key's own code ignores Shift and AltGr: what's typed
+                    // with them held, such as an underscore, is asked for.
+                    let modifiers = u16::from_le_bytes([event.0[32], event.0[33]]);
+                    let modified = cpu.host.video.as_ref().map_or(key, |video| unsafe { (video.key_from_scancode)(scancode as c_int, modifiers, false) });
+                    if let Some(character) = typed_character(key, modified) {
+                        cpu.host.post((WM_CHAR, character, 0));
+                    }
                 }
             }
         }

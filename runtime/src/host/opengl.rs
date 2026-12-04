@@ -100,6 +100,20 @@ thread_local! {
     static RAMP: RefCell<Vec<u16>> = RefCell::new(super::video::identity_ramp());
 }
 
+/// The engine's console window (`ui_console`; `docs/formats.md`).
+struct ConsoleWindow;
+impl ConsoleWindow {
+    /// The pointer to it, 0 while there's none.
+    const POINTER: u32 = 0x0050_1170;
+    /// A byte, set while the window is shown.
+    const SHOWN: u32 = 0xc8;
+
+    fn shown(cpu: &Cpu) -> bool {
+        let window = cpu.r32(Self::POINTER);
+        window != 0 && cpu.r8(window + Self::SHOWN) != 0
+    }
+}
+
 /// The HUD sizes F8 steps through (`mods/hud_size.rs`, kept in the launcher's
 /// settings), as in Drakan: the share of the screen's height the HUD covers,
 /// relative to the original at 640x480. *Original* keeps its pixel size.
@@ -245,7 +259,13 @@ fn rectangle(cpu: &mut Cpu, index: usize, name: &CStr, sets_box: bool) -> u32 {
     // After the box, the whole frame is where the engine draws the pointer, in
     // the frame's unscaled pixels: it's scaled with the menu, so it stays on
     // the widget it would click.
-    let (x, y, width, height) = if MENU_FRAME.with(|menu| menu.get()) {
+    //
+    // The console window spans the whole frame, past the menu box, and its
+    // small parts would count as HUD pieces: while it's open, everything stays
+    // where the game puts it (menu, HUD and pointer alike, so clicks land).
+    let (x, y, width, height) = if ConsoleWindow::shown(cpu) {
+        rect
+    } else if MENU_FRAME.with(|menu| menu.get()) {
         menu_rect(frame, rect).or_else(|| scaled_frame(frame)).unwrap_or(rect)
     } else {
         hud_rect(frame, rect, hud_factor(cpu, frame)).unwrap_or(rect)

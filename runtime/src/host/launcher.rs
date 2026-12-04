@@ -1367,8 +1367,12 @@ fn xdg_paths(game: &Game) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     if !XDG_OFFERED {
         return None;
     }
-    let name = format!("{}-rust", game.title.to_lowercase().replace(' ', "-"));
-    Some((xdg_base("XDG_CONFIG_HOME", ".config")?.join(&name), xdg_base("XDG_DATA_HOME", ".local/share")?.join(&name)))
+    let (config, data) = (xdg_base("XDG_CONFIG_HOME", ".config")?, xdg_base("XDG_DATA_HOME", ".local/share")?);
+    let folders = |title: &str| {
+        let name = format!("{}-rust", title.to_lowercase().replace(' ', "-"));
+        (config.join(&name), data.join(&name))
+    };
+    Some(super::folder_names::in_use(folders(&super::folder_names::without_marks(game.title)), folders(game.title)))
 }
 
 /// Linux only: the launcher's "Files kept" row, or `--xdg`, keeps the settings in
@@ -1480,12 +1484,14 @@ fn settings_path_for(title: &str) -> Option<std::path::PathBuf> {
             return None;
         }
         let pref_path: unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char = symbol(library, "SDL_GetPrefPath");
-        let (owner, title) = (CString::new(SETTINGS_OWNER).unwrap(), CString::new(title).unwrap_or_default());
-        let folder = pref_path(owner.as_ptr(), title.as_ptr());
+        let name = super::folder_names::without_marks(title);
+        let (owner, name) = (CString::new(SETTINGS_OWNER).unwrap(), CString::new(name).unwrap_or_default());
+        let folder = pref_path(owner.as_ptr(), name.as_ptr());
         if folder.is_null() {
             return None;
         }
-        Some(std::path::PathBuf::from(CStr::from_ptr(folder).to_string_lossy().into_owned()).join(USER_SETTINGS_FILE))
+        let path = std::path::PathBuf::from(CStr::from_ptr(folder).to_string_lossy().into_owned()).join(USER_SETTINGS_FILE);
+        Some(super::folder_names::settings_file_in_use(path, title))
     }
 }
 

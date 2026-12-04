@@ -6,6 +6,7 @@ pub mod cd_install;
 pub mod ddraw;
 pub mod dinput;
 pub mod disc;
+mod folder_names;
 pub mod language_pack;
 pub mod gamepad;
 mod gl;

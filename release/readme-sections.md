@@ -1,3 +1,13 @@
+## Enhancements
+
+- **Widescreen**: Hor+, so a wide screen shows more at the sides, with a choice of field of view.
+- **Any resolution**: the screen's own, or a fixed one up to 3840 x 2160.
+- **Scaled HUD**: it grows with the resolution, in the size you pick with F8. While the console is open, the HUD and menus show at their original pixel size.
+- **Controller support**: a full twin-stick layout without set-up, where a light push of the stick walks and a full push runs ([controls](#controller)).
+- **Native on Windows and Linux** (AppImage): no Wine or compatibility settings.
+- **Easy installation from the CD**: the port installs the game from a drive, a disc image or copied files, adds patch 1.02 where needed, and offers the CD's languages.
+- **A launcher** in the look of the game, which finds and checks your game files.
+
 ## The launcher
 
 ![The launcher](release/launcher.png)
@@ -10,7 +20,7 @@ The launcher opens before the game. Your choices are saved in `fakk2-rust.settin
 - **Display**: *Window* or *Fullscreen*.
 - **Language**: *As installed* keeps the language your copy has. With a CD chosen as the game files, its language packs are offered too: *English*, *Deutsch*, *Francais*, *Espanol* or *Italiano* from a CD with several, *English* or *Russian* from a CD of one language (*CD's own* for one the port doesn't know). While the row is chosen, the lines at the bottom name the disc the languages come from.
 - **Field of view**: how wide the view is on a wide screen. *100 degrees* (the default), *90*, *95* or *105 degrees* cap the horizontal angle; *Full height* widens a wide screen by its whole aspect. A 4:3 screen always sees what the original showed.
-- **Left stick**: *Light push walks* (the default) makes a light push of the controller's left stick walk and a full push run, while the game's *Always run* is on. *Original* moves at one speed however far the stick is pushed, as in the original. See *Controller* below.
+- **Left stick**: *Light push walks* (the default) makes a light push of the controller's left stick walk and a full push run, in any direction, while the game's *Always run* is on; it moves diagonally when the stick is more than about 22 degrees off straight ahead, back or sideways. While crouching, Julie rolls sideways only when the stick is within about 30 degrees of straight left or right, and crawls forward or back otherwise. *Original* moves at one speed however far the stick is pushed and takes each of its two axes by itself, as in the original, so a small push to the side already moves diagonally. See *Controller* below.
 - **Resolution**: *Screen* draws at the screen's size, or pick a fixed size (1280 x 720 up to 3840 x 2160, or the 4:3 sizes). The game's own Video menu also lists the wide sizes.
 - **Skip launcher next time**: *On* starts the game straight away from then on. `--launcher` on the command line, or Shift held while the port starts, brings the launcher back.
 - **Hotkeys...**: change the port's own keys (frame counter, fullscreen, HUD size) or controller buttons for them: choose a row, press the new key; Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back the keys below.
@@ -61,11 +71,9 @@ Or pick the CD: a drive, a disc image or the copied files. At *Start game* the p
 
 ## What works
 
-- Any resolution, with Hor+ widescreen: a wide screen shows more at the sides, and the HUD is scaled to the screen.
 - The whole game: menus, every level, cut-scenes, saving and loading (quick save F6, quick load F9).
 - Music and sound.
 - Keyboard and mouse, as in the original.
-- A controller, with gentle walking on the left stick.
 - Installing from the CD, with the UK or US patch 1.02 where needed.
 - The language packs on the CD.
 
@@ -75,7 +83,7 @@ In the game, the controller plays as below. The binds are written by the port in
 
 | Control | Does |
 |---|---|
-| Left stick | Walk and strafe. With the game's *Always run* on, a light push walks and a full push runs (the launcher's *Left stick* row; *Original* runs at any tilt). With *Always run* off, Julie walks |
+| Left stick | Walk and strafe, in eight directions. With the game's *Always run* on, a light push walks and a full push runs, diagonally too (the launcher's *Left stick* row; *Original* runs at any tilt). With *Always run* off, Julie walks. While crouching: crawl forward and back, roll left and right; there's no diagonal roll, and the stick rolls only within about 30 degrees of straight sideways |
 | Right stick | Look around (turns as the mouse does, with the mouse sensitivity) |
 | A | Jump |
 | B | Crouch |

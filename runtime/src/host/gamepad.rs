@@ -46,10 +46,11 @@ const WALK_BUTTON: u32 = 13;
 /// Buttons the joystick reports: SDL's 0 to 10 as they are (JOY1 to JOY11),
 /// then the triggers and the walk button.
 const JOYSTICK_BUTTONS: u32 = 14;
-/// The left stick's tilt up to which Julie walks; past it she runs. The engine
-/// takes the stick as arrow keys (on or off), so this is the only gentler step
-/// it has (user, 2026-11-29: as Drakan's left stick, for jump-and-run parts).
-/// 0.85 (user, 2026-11-29: at 0.7 she ran too soon).
+/// The left stick's tilt, its distance from the centre in any direction, up to
+/// which Julie walks; past it she runs. The engine takes the stick as arrow keys
+/// (on or off), so this is the only gentler step it has (user, 2026-11-29: as
+/// Drakan's left stick, for jump-and-run parts). 0.85 (user, 2026-11-29: at 0.7
+/// she ran too soon).
 const WALK_TILT: f32 = 0.85;
 
 /// The engine's `cl_run` cvar: a pointer to its `cvar_t` (set in `CL_Init`,
@@ -68,6 +69,22 @@ fn runs_by_default(cpu: &Cpu) -> bool {
     let cvar = cpu.r32(cl_run::CVAR_POINTER);
     cvar != 0 && cpu.r32(cvar + cl_run::INTEGER) != 0
 }
+
+/// The engine's `+movedown` button (crouch), a Quake 3 `kbutton_t` at 0xc9f2a0
+/// (its handler is 0x41dc10), and its `active` field: set while any key or
+/// button bound to it is held.
+mod in_down {
+    pub const ACTIVE: u32 = 0xc9_f2b0;
+}
+
+/// Whether crouch is held, on the controller or the keyboard.
+fn crouch_held(cpu: &Cpu) -> bool {
+    cpu.r32(in_down::ACTIVE) != 0
+}
+
+/// While crouched, how far from straight sideways the stick still rolls. The
+/// rest of the circle crawls forward or back.
+const ROLL_SECTOR: f32 = std::f32::consts::PI / 6.0;
 
 /// The binds for the joystick's keys. JOYN is SDL button N-1; the d-pad is
 /// the hat, JOY24 to JOY27 (up, down, right, left).
@@ -141,20 +158,58 @@ fn axis_position(value: f32) -> u32 {
     (0x8000 as f32 + value.clamp(-1.0, 1.0) * 32767.0).round() as u32
 }
 
+/// The stick as one of eight directions of equal size, each axis fully pushed or
+/// centred. The engine takes each axis as an arrow key of its own, so given the
+/// stick as it is, anything past the dead zone beside straight ahead (about 11
+/// degrees at a full push) already moves diagonally; here it takes 22.5.
+fn eight_ways(x: f32, y: f32) -> [f32; 2] {
+    let tilt = x.hypot(y);
+    if tilt < DEAD_ZONE {
+        return [0.0, 0.0];
+    }
+    let least = tilt * (std::f32::consts::PI / 8.0).sin();
+    [x, y].map(|value| if value.abs() > least { value.signum() } else { 0.0 })
+}
+
+/// The stick while crouched, as one of four directions. The game then only
+/// crawls forward or back and rolls left or right, and sideways wins over the
+/// other (`global/julie_torso.st`, `CROUCH_IDLE` to `CROUCH_WALK_BACKWARD`), so a
+/// diagonal is a sideways roll. Only a stick within `ROLL_SECTOR` of straight
+/// sideways rolls (user, 2026-12-04: a push a little to the side rolled).
+fn crouched_ways(x: f32, y: f32) -> [f32; 2] {
+    let tilt = x.hypot(y);
+    if tilt < DEAD_ZONE {
+        [0.0, 0.0]
+    } else if y.abs() < tilt * ROLL_SECTOR.sin() {
+        [x.signum(), 0.0]
+    } else {
+        [0.0, y.signum()]
+    }
+}
+
 /// The joystick's state for `joyGetPosEx`: x, y, z, r, u, v, buttons and the
 /// hat's angle in hundredths of a degree (0xffff when centred). Centred, with
-/// nothing pressed, while a menu is up. `runs` is whether "Always run" is on:
-/// then a light push holds the walk button.
-pub fn joystick(pad: &Pad, menu: bool, runs: bool) -> ([u32; 6], u32, u32) {
+/// nothing pressed, while a menu is up. `runs` is whether "Always run" is on,
+/// `crouched` whether crouch is held. `light_walks` is the launcher's *Left
+/// stick* row on *Light push walks*: the stick then gives eight equal
+/// directions, four while crouched, and a light push holds the walk button
+/// while the game runs. Otherwise (*Original*) each axis goes through.
+pub fn joystick(pad: &Pad, menu: bool, runs: bool, crouched: bool, light_walks: bool) -> ([u32; 6], u32, u32) {
     if menu {
         return ([0x8000; 6], 0, 0xffff);
     }
+    let [x, y] = pad.sticks[0];
+    let [across, along] = match (light_walks, crouched) {
+        (true, true) => crouched_ways(x, y),
+        (true, false) => eight_ways(x, y),
+        (false, _) => [x, y],
+    };
     let mut axes = [0x8000; 6];
-    axes[0] = axis_position(pad.sticks[0][0]);
-    axes[1] = axis_position(pad.sticks[0][1]);
+    axes[0] = axis_position(across);
+    axes[1] = axis_position(along);
     let mut buttons = pad.buttons & 0x7ff & !(1 << BUTTON_START);
-    let tilt = pad.sticks[0][0].abs().max(pad.sticks[0][1].abs());
-    if runs && tilt >= DEAD_ZONE && tilt < WALK_TILT {
+    let tilt = x.hypot(y);
+    if light_walks && runs && tilt >= DEAD_ZONE && tilt < WALK_TILT {
         buttons |= 1 << WALK_BUTTON;
     }
     for (index, &button) in TRIGGER_BUTTONS.iter().enumerate() {
@@ -288,12 +343,10 @@ pub fn write_caps(cpu: &mut Cpu, at: u32) {
 
 /// `joyGetPosEx`: fills the game's JOYINFOEX (x at +8 to the hat at +40).
 pub fn write_position(cpu: &mut Cpu, at: u32) {
-    let (axes, mut buttons, hat) = joystick(&cpu.host.pad, opengl::menu_shown(), runs_by_default(cpu));
-    // The launcher's Left stick row (`mods/left_stick.rs`): *Original* (1)
-    // never holds the walk button.
-    if super::mod_choice(cpu, "left_stick") == Some(1) {
-        buttons &= !(1 << WALK_BUTTON);
-    }
+    // The launcher's Left stick row (`mods/left_stick.rs`): 1 is *Original*.
+    let light_walks = super::mod_choice(cpu, "left_stick") != Some(1);
+    let (axes, buttons, hat) =
+        joystick(&cpu.host.pad, opengl::menu_shown(), runs_by_default(cpu), crouch_held(cpu), light_walks);
     for (index, value) in axes.iter().enumerate() {
         cpu.w32(at + 8 + 4 * index as u32, *value);
     }
@@ -338,8 +391,8 @@ mod tests {
         pad.sticks[0] = [1.0, 0.0];
         pad.buttons = 1;
         pad.triggers[1] = true;
-        assert_eq!(joystick(&pad, true, true), ([0x8000; 6], 0, 0xffff));
-        let (axes, buttons, hat) = joystick(&pad, false, true);
+        assert_eq!(joystick(&pad, true, true, false, true), ([0x8000; 6], 0, 0xffff));
+        let (axes, buttons, hat) = joystick(&pad, false, true, false, true);
         assert_eq!(axes[0], 0xffff);
         assert_eq!(buttons, 1 | 1 << 12);
         assert_eq!(hat, 0xffff);
@@ -349,24 +402,88 @@ mod tests {
     fn start_and_the_d_pad_are_not_joystick_buttons() {
         let mut pad = Pad::default();
         pad.buttons = 1 << BUTTON_START | 1 << BUTTON_DPAD_RIGHT;
-        let (_, buttons, hat) = joystick(&pad, false, true);
+        let (_, buttons, hat) = joystick(&pad, false, true, false, true);
         assert_eq!(buttons, 0);
         assert_eq!(hat, 9000);
+    }
+
+    /// The left stick's x and y axes and whether the walk button is held.
+    fn left_stick(x: f32, y: f32, light_walks: bool) -> (u32, u32, bool) {
+        let mut pad = Pad::default();
+        pad.sticks[0] = [x, y];
+        let (axes, buttons, _) = joystick(&pad, false, true, false, light_walks);
+        (axes[0], axes[1], buttons & (1 << WALK_BUTTON) != 0)
+    }
+
+    /// The left stick's x and y axes while crouch is held.
+    fn crouched_stick(x: f32, y: f32, light_walks: bool) -> (u32, u32) {
+        let mut pad = Pad::default();
+        pad.sticks[0] = [x, y];
+        let (axes, _, _) = joystick(&pad, false, true, true, light_walks);
+        (axes[0], axes[1])
+    }
+
+    const LOW: u32 = 1;
+    const MIDDLE: u32 = 0x8000;
+    const HIGH: u32 = 0xffff;
+
+    #[test]
+    fn a_full_diagonal_runs() {
+        // A round stick reads about 0.71 on each axis there.
+        assert_eq!(left_stick(0.707, -0.707, true), (HIGH, LOW, false));
+        assert_eq!(left_stick(-0.707, 0.707, true), (LOW, HIGH, false));
+        assert_eq!(left_stick(0.35, -0.35, true), (HIGH, LOW, true));
+    }
+
+    #[test]
+    fn the_eight_directions_are_equal() {
+        // 17 and 22 degrees off straight ahead are still ahead, 23 is diagonal.
+        assert_eq!(left_stick(0.3, -0.95, true), (MIDDLE, LOW, false));
+        assert_eq!(left_stick(0.375, -0.927, true), (MIDDLE, LOW, false));
+        assert_eq!(left_stick(0.391, -0.921, true), (HIGH, LOW, false));
+        // 67 degrees is diagonal, 68 is sideways.
+        assert_eq!(left_stick(0.921, -0.391, true), (HIGH, LOW, false));
+        assert_eq!(left_stick(0.927, -0.375, true), (HIGH, MIDDLE, false));
+        // The dead zone is round: two small readings together can leave it.
+        assert_eq!(left_stick(0.1, -0.1, true), (MIDDLE, MIDDLE, false));
+        assert_eq!(left_stick(0.15, -0.15, true), (HIGH, LOW, true));
+    }
+
+    #[test]
+    fn crouched_the_stick_rolls_only_near_sideways() {
+        // 45 and 59 degrees off straight ahead or back still crawl.
+        assert_eq!(crouched_stick(0.707, -0.707, true), (MIDDLE, LOW));
+        assert_eq!(crouched_stick(0.857, -0.515, true), (MIDDLE, LOW));
+        assert_eq!(crouched_stick(-0.857, 0.515, true), (MIDDLE, HIGH));
+        // 61 degrees rolls, with no forward or back beside it.
+        assert_eq!(crouched_stick(0.875, -0.485, true), (HIGH, MIDDLE));
+        assert_eq!(crouched_stick(-0.875, 0.485, true), (LOW, MIDDLE));
+        assert_eq!(crouched_stick(1.0, 0.0, true), (HIGH, MIDDLE));
+        assert_eq!(crouched_stick(0.1, -0.1, true), (MIDDLE, MIDDLE));
+        // *Original* stays as the game had it.
+        assert_eq!(crouched_stick(0.707, -0.707, false), (axis_position(0.707), axis_position(-0.707)));
+    }
+
+    #[test]
+    fn the_original_stick_takes_each_axis_by_itself() {
+        let (x, y, walks) = left_stick(0.3, -0.95, false);
+        assert_eq!((x, y, walks), (axis_position(0.3), axis_position(-0.95), false));
+        assert!(!left_stick(0.0, -0.5, false).2);
     }
 
     #[test]
     fn a_light_push_walks_when_the_game_runs() {
         let mut pad = Pad::default();
         pad.sticks[0] = [0.0, -0.5];
-        assert_eq!(joystick(&pad, false, true).1, 1 << WALK_BUTTON);
+        assert_eq!(joystick(&pad, false, true, false, true).1, 1 << WALK_BUTTON);
         // Always run off: the game walks by itself, at any tilt.
-        assert_eq!(joystick(&pad, false, false).1, 0);
+        assert_eq!(joystick(&pad, false, false, false, true).1, 0);
         pad.sticks[0] = [0.0, -0.9];
-        assert_eq!(joystick(&pad, false, false).1, 0);
+        assert_eq!(joystick(&pad, false, false, false, true).1, 0);
         // A full push runs, a resting stick holds nothing.
-        assert_eq!(joystick(&pad, false, true).1, 0);
+        assert_eq!(joystick(&pad, false, true, false, true).1, 0);
         pad.sticks[0] = [0.1, 0.0];
-        assert_eq!(joystick(&pad, false, true).1, 0);
+        assert_eq!(joystick(&pad, false, true, false, true).1, 0);
     }
 
     #[test]
