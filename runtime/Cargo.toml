@@ -11,6 +11,8 @@ symphonia = { version = "=0.5.4", default-features = false, features = ["mp3"] }
 # Shared by every runtime, own copies too: `./port` mounts it, and the
 # generated repo carries it beside `runtime/`.
 recomp-disc = { path = "../disc" }
+# 3D sound, shared the same way by the ports with "recompOpenAl" in port.json.
+recomp-audio3d = { path = "../audio3d" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

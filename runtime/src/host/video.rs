@@ -16,6 +16,9 @@ const INIT_GAMEPAD: u32 = 0x2000;
 const WINDOW_FULLSCREEN: u64 = 0x1;
 const WINDOW_OPENGL: u64 = 0x2;
 const WINDOW_RESIZABLE: u64 = 0x20;
+/// The window gets the screen's own pixels on a scaled desktop (Wayland,
+/// macOS), instead of a smaller picture that the system stretches.
+const WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x2000;
 const GL_CONTEXT_MAJOR_VERSION: c_int = 17;
 const GL_CONTEXT_MINOR_VERSION: c_int = 18;
 const GL_CONTEXT_PROFILE_MASK: c_int = 20;
@@ -117,7 +120,6 @@ struct GlScreen {
     swap: unsafe extern "C" fn(Pointer) -> bool,
     /// SDL_GL_GetProcAddress, for the game's own OpenGL calls.
     address: unsafe extern "C" fn(*const c_char) -> Pointer,
-    set_interval: unsafe extern "C" fn(c_int) -> bool,
     /// Where a game that draws with OpenGL itself draws (`set_game_size`).
     target: Option<GameTarget>,
     size: unsafe extern "C" fn(Pointer, *mut c_int, *mut c_int) -> bool,
@@ -183,7 +185,6 @@ impl GlScreen {
                 overlay_shown: false,
                 swap: symbol(library, "SDL_GL_SwapWindow"),
                 address,
-                set_interval,
                 target: None,
                 size: symbol(library, "SDL_GetWindowSize"),
                 size_in_pixels: symbol(library, "SDL_GetWindowSizeInPixels"),
@@ -214,8 +215,33 @@ impl GlScreen {
 
 type Pointer = *mut c_void;
 
-/// The primary display's desktop size, before the game opens its window, or
-/// None without a display.
+/// A display mode's size in pixels. On a scaled Wayland desktop SDL gives the
+/// size in the desktop's units (2560x1600 at 150% is 1707x1067) and the pixels
+/// per unit beside it. The product can end in a half (1707 x 1.5), and screens
+/// have even sizes, so it goes to the nearest even number.
+fn in_pixels(width: i32, height: i32, density: f32) -> (i32, i32) {
+    if density <= 1.0 {
+        return (width, height);
+    }
+    let even = |units: i32| (units as f32 * density / 2.0).round() as i32 * 2;
+    (even(width), even(height))
+}
+
+#[cfg(test)]
+#[test]
+fn a_scaled_desktops_size_is_its_screens_pixels() {
+    // 2560x1600 at 150%, with the density as set or as the sizes give it.
+    assert_eq!(in_pixels(1707, 1067, 1.5), (2560, 1600));
+    assert_eq!(in_pixels(1707, 1067, 2560.0 / 1707.0), (2560, 1600));
+    assert_eq!(in_pixels(2048, 1280, 1.25), (2560, 1600));
+    assert_eq!(in_pixels(1463, 914, 1.75), (2560, 1600));
+    assert_eq!(in_pixels(1093, 614, 1.25), (1366, 768));
+    // Unscaled, whatever the screen's size.
+    assert_eq!(in_pixels(1365, 767, 1.0), (1365, 767));
+}
+
+/// The primary display's desktop size in pixels, before the game opens its
+/// window, or None without a display.
 pub fn desktop_size() -> Option<(i32, i32)> {
     unsafe {
         let library = sys::open_sdl();
@@ -229,7 +255,7 @@ pub fn desktop_size() -> Option<(i32, i32)> {
         let primary: unsafe extern "C" fn() -> u32 = symbol(library, "SDL_GetPrimaryDisplay");
         let desktop: unsafe extern "C" fn(u32) -> *const DisplayMode = symbol(library, "SDL_GetDesktopDisplayMode");
         let mode = desktop(primary()).as_ref()?;
-        (mode.width > 0 && mode.height > 0).then_some((mode.width, mode.height))
+        (mode.width > 0 && mode.height > 0).then(|| in_pixels(mode.width, mode.height, mode.pixel_density))
     }
 }
 
@@ -256,6 +282,8 @@ pub struct Video {
     fullscreen: bool,
     /// Whether presenting waits for the display's refresh.
     vsync: bool,
+    set_swap_interval: unsafe extern "C" fn(c_int) -> bool,
+    set_render_vsync: unsafe extern "C" fn(Pointer, c_int) -> bool,
     display_for_window: unsafe extern "C" fn(Pointer) -> u32,
     display_mode: unsafe extern "C" fn(u32) -> *const DisplayMode,
     /// Mouse buttons held, as SDL numbers them, one bit each.
@@ -293,6 +321,8 @@ pub struct Video {
     show_cursor: unsafe extern "C" fn() -> bool,
     hide_cursor: unsafe extern "C" fn() -> bool,
     set_window_size: unsafe extern "C" fn(Pointer, c_int, c_int) -> bool,
+    /// The window's pixels per unit of its size.
+    pixel_density: unsafe extern "C" fn(Pointer) -> f32,
 }
 
 impl Video {
@@ -332,7 +362,7 @@ impl Video {
             // way: switched afterwards, it shows as a window, off to one side, until the
             // game first reads its events (Incubation; user, 2026-12-04).
             let fullscreen = std::env::var_os("RECOMP_FULLSCREEN").is_some_and(|value| value == "1");
-            let flags = WINDOW_RESIZABLE | if fullscreen { WINDOW_FULLSCREEN } else { 0 };
+            let flags = WINDOW_RESIZABLE | WINDOW_HIGH_PIXEL_DENSITY | if fullscreen { WINDOW_FULLSCREEN } else { 0 };
             if choice != "cpu" {
                 let set_attribute: unsafe extern "C" fn(c_int, c_int) -> bool = symbol(library, "SDL_GL_SetAttribute");
                 let destroy_window: unsafe extern "C" fn(Pointer) = symbol(library, "SDL_DestroyWindow");
@@ -402,6 +432,8 @@ impl Video {
                 present_time: 0.0,
                 fullscreen,
                 vsync,
+                set_swap_interval: symbol(library, "SDL_GL_SetSwapInterval"),
+                set_render_vsync: symbol(library, "SDL_SetRenderVSync"),
                 display_for_window: symbol(library, "SDL_GetDisplayForWindow"),
                 display_mode: symbol(library, "SDL_GetCurrentDisplayMode"),
                 buttons: 0,
@@ -432,7 +464,14 @@ impl Video {
                 show_cursor: symbol(library, "SDL_ShowCursor"),
                 hide_cursor: symbol(library, "SDL_HideCursor"),
                 set_window_size: symbol(library, "SDL_SetWindowSize"),
+                pixel_density: symbol(library, "SDL_GetWindowPixelDensity"),
             };
+            if let Some(screen) = video.gl.as_ref() {
+                let (mut units, mut pixels) = ((0, 0), (0, 0));
+                (screen.size)(window, &mut units.0, &mut units.1);
+                (screen.size_in_pixels)(window, &mut pixels.0, &mut pixels.1);
+                crate::runlog::line(&format!("window: {}x{}, {}x{} pixels", units.0, units.1, pixels.0, pixels.1));
+            }
             if fullscreen {
                 // With OpenGL on Wayland the buffer being drawn to can still have the size the
                 // window was made with while the window already reports the screen's: the next
@@ -473,6 +512,21 @@ impl Video {
     }
 
     pub fn vsync(&self) -> bool {
+        self.vsync
+    }
+
+    /// Turns waiting for the display's refresh on or off while the game runs.
+    /// Returns whether it's on now: a driver can refuse either.
+    fn set_vsync(&mut self, wanted: bool) -> bool {
+        let done = unsafe {
+            match self.gl {
+                Some(_) => (self.set_swap_interval)(wanted as c_int),
+                None => (self.set_render_vsync)(self.renderer, wanted as c_int),
+            }
+        };
+        if done {
+            self.vsync = wanted;
+        }
         self.vsync
     }
 
@@ -1023,14 +1077,13 @@ impl Video {
             }
         }
         if !self.fullscreen {
-            unsafe { (self.set_window_size)(self.window, width, height) };
-        }
-    }
-
-    /// The game's `wglSwapIntervalEXT`.
-    pub fn set_swap_interval(&mut self, interval: i32) {
-        if let Some(screen) = self.gl.as_ref() {
-            self.vsync = unsafe { (screen.set_interval)(interval) } && interval != 0;
+            // A window is sized in the desktop's units: this many give it the
+            // frame's pixels.
+            unsafe {
+                let density = (self.pixel_density)(self.window).max(1.0);
+                let units = |pixels: i32| (pixels as f32 / density).round() as i32;
+                (self.set_window_size)(self.window, units(width), units(height));
+            }
         }
     }
 }
@@ -1362,6 +1415,36 @@ pub(crate) fn handle_event(cpu: &mut Cpu, event: &Event) {
     }
 }
 
+/// Turns waiting for the display's refresh on or off, says which, and keeps the
+/// choice for the next start. Scripted runs don't keep it, so one test run can't
+/// change the next.
+fn toggle_vsync(cpu: &mut Cpu) {
+    use crate::host::hotkeys;
+    let Some(video) = cpu.host.video.as_mut() else { return };
+    let wanted = !video.vsync;
+    let on = video.set_vsync(wanted);
+    if on != wanted {
+        crate::host::show_note(cpu, "VSync can't be changed here");
+        return;
+    }
+    if !cpu.host.script.scripted {
+        crate::host::launcher::save_setting(cpu.host.title, "vsync", if on { "1" } else { "0" });
+    }
+    let key = hotkeys::display_name(hotkeys::key(hotkeys::VSYNC));
+    crate::host::show_note(cpu, &format!("VSync {} ({key})", if on { "on" } else { "off" }));
+}
+
+/// A script's `hotkey:NAME` step: does what pressing that hotkey's key does.
+pub fn script_hotkey(cpu: &mut Cpu, name: &str) {
+    use crate::host::hotkeys;
+    let Some(index) = hotkeys::HOTKEYS.iter().position(|hotkey| hotkey.name == name) else {
+        println!("no hotkey {name}");
+        return;
+    };
+    println!("hotkey {name}");
+    run_hotkey(cpu, hotkeys::action(hotkeys::key(index)), true);
+}
+
 /// Does what a hotkey (a key or controller button the launcher's "Hotkeys..." page set)
 /// stands for, on its press. True when it was one, so the game doesn't get it. F9 isn't
 /// one: no FAKK 2 mod counts it, and it's the game's own quick load.
@@ -1372,6 +1455,7 @@ fn run_hotkey(cpu: &mut Cpu, hotkey: Option<usize>, down: bool) -> bool {
     }
     match hotkey {
         hotkeys::STATS => toggle_stats(cpu),
+        hotkeys::VSYNC => toggle_vsync(cpu),
         // The HUD size is the port's; the game binds nothing to F8.
         hotkeys::HUD_SIZE => cpu.host.f8_presses += 1,
         hotkeys::FULLSCREEN => {

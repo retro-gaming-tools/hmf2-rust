@@ -4,6 +4,9 @@
 #[path = "../mods/com_error.rs"]
 pub mod com_error;
 pub use com_error::*;
+#[path = "../mods/cvar.rs"]
+pub mod cvar;
+pub use cvar::*;
 #[path = "../mods/first_view_hud.rs"]
 pub mod first_view_hud;
 pub use first_view_hud::*;
@@ -28,6 +31,9 @@ pub use resolution::*;
 #[path = "../mods/resolution_label.rs"]
 pub mod resolution_label;
 pub use resolution_label::*;
+#[path = "../mods/sound_settings.rs"]
+pub mod sound_settings;
+pub use sound_settings::*;
 #[path = "../mods/video_modes.rs"]
 pub mod video_modes;
 pub use video_modes::*;

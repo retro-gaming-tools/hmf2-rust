@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "fakk2-rust"
-version = "0.5.3-beta"
+version = "0.6.0-beta"
 dependencies = [
  "recomp-runtime",
 ]
@@ -152,6 +152,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "recomp-audio3d"
+version = "0.1.0"
+
+[[package]]
 name = "recomp-disc"
 version = "0.1.0"
 
@@ -161,6 +165,7 @@ version = "0.1.0"
 dependencies = [
  "lewton",
  "libc",
+ "recomp-audio3d",
  "recomp-disc",
  "sha2",
  "symphonia",

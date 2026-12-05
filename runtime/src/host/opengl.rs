@@ -234,12 +234,22 @@ pub fn scaled_frame(frame: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
     scaled(frame, (0, 0, frame.0, frame.1))
 }
 
+/// Where the engine's menu box starts in a frame, as OpenGL counts it (y from
+/// the bottom). The engine centres the box from the top left and rounds down,
+/// so on a frame of odd height the y here rounds up. With it rounded down, a
+/// 1707x1067 frame (2560x1600 at 150% desktop scaling) showed the menu split:
+/// not seen as a menu, its halves went to the top and bottom edges as HUD
+/// pieces (user, 2026-12-04).
+fn menu_box(frame: (i32, i32)) -> (i32, i32) {
+    ((frame.0 - MENU.0) / 2, (frame.1 - MENU.1 + 1) / 2)
+}
+
 fn scaled(frame: (i32, i32), rect: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
     let scale = (frame.0 as f64 / MENU.0 as f64).min(frame.1 as f64 / MENU.1 as f64);
     if scale <= 1.0 {
         return None;
     }
-    let (box_x, box_y) = ((frame.0 - MENU.0) / 2, (frame.1 - MENU.1) / 2);
+    let (box_x, box_y) = menu_box(frame);
     let (x, y, width, height) = rect;
     let left = (frame.0 as f64 - MENU.0 as f64 * scale) / 2.0;
     let bottom = (frame.1 as f64 - MENU.1 as f64 * scale) / 2.0;
@@ -249,11 +259,66 @@ fn scaled(frame: (i32, i32), rect: (i32, i32, i32, i32)) -> Option<(i32, i32, i3
     Some((x0, y0, x1 - x0, y1 - y0))
 }
 
+thread_local! {
+    /// The viewport last asked for when it's larger than the driver makes:
+    /// the viewport is the whole frame instead, and glOrtho stands in for it.
+    static OVERSIZED: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
+}
+
+/// The largest viewport the driver makes. A larger one is cut to this without
+/// a word: the whole frame scaled with the menu is 17280 wide at 3840x2160,
+/// over the usual 16384, and the pointer stopped short of the menu's right
+/// side (user, 2026-12-04).
+fn viewport_limit() -> (i32, i32) {
+    static LIMIT: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        const MAX_VIEWPORT_DIMS: u32 = 0x0d3a;
+        let get: unsafe extern "system" fn(u32, *mut i32) = unsafe { std::mem::transmute(address(229, c"glGetIntegerv")) };
+        let mut most = [0i32; 2];
+        unsafe { get(MAX_VIEWPORT_DIMS, most.as_mut_ptr()) };
+        crate::runlog::line(&format!("largest viewport: {}x{}", most[0], most[1]));
+        if most[0] > 0 && most[1] > 0 { (most[0], most[1]) } else { (i32::MAX, i32::MAX) }
+    })
+}
+
+/// The projection (left, right, bottom, top) that draws in a viewport of the
+/// whole frame what `ortho` draws in `viewport`.
+fn ortho_in_frame(frame: (i32, i32), viewport: (i32, i32, i32, i32), ortho: [f64; 4]) -> [f64; 4] {
+    let along = |from: f64, to: f64, start: i32, size: i32, extent: i32| {
+        let per_pixel = (to - from) / size as f64;
+        let first = from - start as f64 * per_pixel;
+        (first, first + extent as f64 * per_pixel)
+    };
+    let (x, y, width, height) = viewport;
+    let (left, right) = along(ortho[0], ortho[1], x, width, frame.0);
+    let (bottom, top) = along(ortho[2], ortho[3], y, height, frame.1);
+    [left, right, bottom, top]
+}
+
+/// glOrtho. The engine sets each 2D area as viewport, scissor, then this.
+fn ortho(cpu: &mut Cpu) -> u32 {
+    // Six doubles, each two of the call's words, low word first.
+    let mut values: [f64; 6] = std::array::from_fn(|n| {
+        let word = 2 * n as u32;
+        f64::from_bits(cpu.arg(word) as u64 | (cpu.arg(word + 1) as u64) << 32)
+    });
+    if let Some(viewport) = OVERSIZED.with(|oversized| oversized.get()) {
+        let frame = cpu.host.video.as_ref().map_or(MENU, |video| video.drawable_size());
+        let sides = ortho_in_frame(frame, viewport, [values[0], values[1], values[2], values[3]]);
+        values[..4].copy_from_slice(&sides);
+    }
+    let call: unsafe extern "system" fn(f64, f64, f64, f64, f64, f64) = unsafe { std::mem::transmute(address(146, c"glOrtho")) };
+    let [left, right, bottom, top, near, far] = values;
+    unsafe { call(left, right, bottom, top, near, far) };
+    0
+}
+
 /// glViewport and glScissor, with the menu's rectangles scaled.
 fn rectangle(cpu: &mut Cpu, index: usize, name: &CStr, sets_box: bool) -> u32 {
     let rect = (cpu.arg(0) as i32, cpu.arg(1) as i32, cpu.arg(2) as i32, cpu.arg(3) as i32);
     let frame = cpu.host.video.as_ref().map_or(MENU, |video| video.drawable_size());
-    if sets_box && rect == ((frame.0 - MENU.0) / 2, (frame.1 - MENU.1) / 2, MENU.0, MENU.1) {
+    let (box_x, box_y) = menu_box(frame);
+    if sets_box && rect == (box_x, box_y, MENU.0, MENU.1) {
         MENU_FRAME.with(|menu| menu.set(true));
     }
     // After the box, the whole frame is where the engine draws the pointer, in
@@ -263,13 +328,22 @@ fn rectangle(cpu: &mut Cpu, index: usize, name: &CStr, sets_box: bool) -> u32 {
     // The console window spans the whole frame, past the menu box, and its
     // small parts would count as HUD pieces: while it's open, everything stays
     // where the game puts it (menu, HUD and pointer alike, so clicks land).
-    let (x, y, width, height) = if ConsoleWindow::shown(cpu) {
+    let (mut x, mut y, mut width, mut height) = if ConsoleWindow::shown(cpu) {
         rect
     } else if MENU_FRAME.with(|menu| menu.get()) {
         menu_rect(frame, rect).or_else(|| scaled_frame(frame)).unwrap_or(rect)
     } else {
         hud_rect(frame, rect, hud_factor(cpu, frame)).unwrap_or(rect)
     };
+    // `sets_box`: this is glViewport, the one the driver limits.
+    if sets_box {
+        let limit = viewport_limit();
+        let oversized = (width > limit.0 || height > limit.1).then_some((x, y, width, height));
+        OVERSIZED.with(|kept| kept.set(oversized));
+        if oversized.is_some() {
+            (x, y, width, height) = (0, 0, frame.0, frame.1);
+        }
+    }
     let call: unsafe extern "system" fn(i32, i32, i32, i32) = unsafe { std::mem::transmute(address(index, name)) };
     unsafe { call(x, y, width, height) };
     0
@@ -520,6 +594,7 @@ fn find(name: &str) -> Option<GuestFn> {
     super::table! { name;
         "glViewport" 4 |cpu| { rectangle(cpu, 0, c"glViewport", true) }
         "glScissor" 4 |cpu| { rectangle(cpu, 84, c"glScissor", false) }
+        "glOrtho" 12 |cpu| { ortho(cpu) }
         "glTexParameteri" 3 |cpu| { tex_parameter_i(cpu) }
         "glTexParameterf" 3 |cpu| { tex_parameter_f(cpu) }
         "glReadBuffer" 1 |cpu| { buffer(cpu, 99, c"glReadBuffer") }
@@ -536,11 +611,10 @@ fn find(name: &str) -> Option<GuestFn> {
         "wglSetPixelFormat" 3 |_cpu| { 1 }
         "wglGetPixelFormat" 1 |_cpu| { 1 }
         "wglDescribePixelFormat" 4 |cpu| { describe_pixel_format(cpu) }
+        // The game sends its `r_swapInterval`, 0 unless set in its console, which would
+        // tear. The window keeps what the launcher's VSync row chose.
         "wglSwapIntervalEXT" 1 |cpu| {
-            let interval = cpu.arg(0) as i32;
-            if let Some(video) = cpu.host.video.as_mut() {
-                video.set_swap_interval(interval);
-            }
+            println!("opengl32: the game asked for swap interval {}; the launcher's VSync row decides", cpu.arg(0) as i32);
             1
         }
     }
@@ -635,6 +709,27 @@ mod tests {
         assert_eq!(menu_rect((1280, 720), (832, 120, 128, 224)), Some((928, 0, 192, 336)));
         // Its viewport reaches below the box, where the scissor cuts it off.
         assert_eq!(menu_rect((1280, 720), (832, 88, 128, 256)), Some((928, -48, 192, 384)));
+    }
+
+    #[test]
+    fn the_menu_box_of_an_odd_height_is_found() {
+        // 1707x1067: the engine's box, 293 from the top, is 294 from the
+        // bottom, and fills the frame's height.
+        assert_eq!(super::menu_box((1707, 1067)), (533, 294));
+        assert_eq!(menu_rect((1707, 1067), (533, 294, 640, 480)), Some((142, 0, 1423, 1067)));
+        assert_eq!(super::menu_box((1280, 720)), (320, 120));
+    }
+
+    #[test]
+    fn a_viewport_too_large_is_drawn_through_the_projection() {
+        // 3840x2160: the frame scaled with the menu is 17280 wide.
+        let viewport = scaled_frame((3840, 2160)).unwrap();
+        assert_eq!(viewport, (-6720, -3780, 17280, 9720));
+        let [left, right, bottom, top] = super::ortho_in_frame((3840, 2160), viewport, [0.0, 3840.0, 2160.0, 0.0]);
+        // The menu's right edge (2240 in the frame's pixels) lands where the
+        // scaled box ends, 3360, and the box fills the frame's height.
+        assert!(((2240.0 - left) / (right - left) * 3840.0 - 3360.0).abs() < 1e-6);
+        assert!((bottom - 1320.0).abs() < 1e-6 && (top - 840.0).abs() < 1e-6);
     }
 
     #[test]

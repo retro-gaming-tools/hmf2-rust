@@ -11,43 +11,24 @@
 //! size from the list still sets `r_mode` as in the original.
 
 use crate::code::*;
+use crate::mods::cvar::Cvar;
 use recomp_runtime::Cpu;
 
 /// The frame's width and height (glconfig).
 const VIDEO_WIDTH: u32 = 0xb12868;
 const VIDEO_HEIGHT: u32 = 0xb1286c;
-/// The string "ui_newvidmode" in `fakk2.exe`.
-const UI_NEWVIDMODE: u32 = 0x4df828;
 /// The sizes the menu's list names.
 const LISTED: [(u32, u32); 6] = [(640, 480), (800, 600), (1024, 768), (1152, 864), (1280, 1024), (1600, 1200)];
-/// Any address in `fakk2.exe`'s code, for the return the called function pops.
-const RETURN: u32 = 0x40ab60;
 
 /// The field's text for a frame size, when the menu's list has no entry for it.
 fn label(width: u32, height: u32) -> Option<String> {
     (!LISTED.contains(&(width, height))).then(|| format!("{width} x {height}"))
 }
 
-/// `Cvar_Set(name, value)` (0x42f2a0, cdecl) with a value written below the
-/// stack.
-fn set_cvar(cpu: &mut Cpu, name: u32, value: &str) {
-    let saved = cpu.esp;
-    let text = (saved - 64) & !3;
-    for (n, byte) in value.bytes().chain(std::iter::once(0)).take(63).enumerate() {
-        cpu.w8(text + n as u32, byte);
-    }
-    cpu.esp = text;
-    cpu.push(text);
-    cpu.push(name);
-    cpu.push(RETURN);
-    f_0042f2a0(cpu);
-    cpu.esp = saved;
-}
-
 pub fn f_0040ab60(cpu: &mut Cpu) {
     o_0040ab60(cpu);
     if let Some(text) = label(cpu.r32(VIDEO_WIDTH), cpu.r32(VIDEO_HEIGHT)) {
-        set_cvar(cpu, UI_NEWVIDMODE, &text);
+        Cvar::set(cpu, "ui_newvidmode", &text);
     }
 }
 

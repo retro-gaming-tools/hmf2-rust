@@ -2,7 +2,7 @@
   "name": "fakk2",
   "title": "Heavy Metal: F.A.K.K. 2",
   "needs": "Heavy Metal: F.A.K.K. 2 with the official patch 1.02 (any language), or its CD (with the UK or US patch 1.02 file for a CD that needs it)",
-  "recompVersion": "0.5.3-beta",
+  "recompVersion": "0.6-beta",
   "recompRepo": "retro-gaming-tools/hmf2-rust",
   "recompCommand": "fakk2.exe +set r_mode -1 +set r_customwidth {desktop-width} +set r_customheight {desktop-height} +set com_maxfps 0 +set in_mouse -1 +set in_joystick 1 +exec fakk2-rust-pad.cfg",
   "recompRegistry": [
@@ -20,6 +20,7 @@
   "recompVersionNames": {
     "fakk2.exe": "patch 1.02"
   },
+  "recompOpenAl": true,
   "launcherTheme": {
     "style": "rust",
     "background": "241c18",

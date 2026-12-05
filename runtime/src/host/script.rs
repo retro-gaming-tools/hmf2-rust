@@ -8,6 +8,8 @@
 //! `trigger:lt` (a trigger pressed and released), `peek:ADDRESS` (prints the
 //! 32-bit value there, in hex), `poke:ADDRESS,VALUE` (writes one, both in hex), `answer:yes` or `answer:no` (how questions a
 //! mod asks are answered, since there's no window to click) and `quit`.
+//! `record` starts keeping the finished sound mix, and `wav:NAME` saves it
+//! to `RECOMP_OUT`.
 //! With a display, as under `RECOMP_DISPLAY=1`, `stats` shows or hides the
 //! frame counter, and `window:NAME` saves what the window shows, with the
 //! counter or a mod's question over the picture, where `shot` saves the
@@ -325,11 +327,25 @@ pub fn advance(cpu: &mut Cpu) {
             "f8" => {
                 cpu.host.f8_presses += 1;
             }
+            // Presses one of the port's hotkeys, by its name in `host/hotkeys.rs`.
+            "hotkey" => crate::host::video::script_hotkey(cpu, value),
             "audio" => {
-                println!("sound peak {:.3}, music peak {:.3}, long Miles samples playing {}", cpu.host.audio.peak, cpu.host.audio.peak_music, super::miles::playing_long(&cpu.host.miles));
+                let spatial = super::miles::report_3d(&mut cpu.host.miles);
+                println!("sound peak {:.3}, music peak {:.3}, long Miles samples playing {}, {spatial}", cpu.host.audio.peak, cpu.host.audio.peak_music, super::miles::playing_long(&cpu.host.miles));
                 cpu.host.audio.peak = 0.0;
                 cpu.host.audio.peak_music = 0.0;
             }
+            "record" => cpu.host.audio.record = Some(Default::default()),
+            "wav" => match cpu.host.audio.record.take() {
+                Some(recording) => {
+                    let path = format!("{}/{value}.wav", cpu.host.script.output);
+                    match std::fs::write(&path, recording.wav()) {
+                        Ok(()) => println!("{:.1} seconds of sound in {} channels saved as {value}.wav", recording.seconds(), recording.channels),
+                        Err(error) => println!("couldn't save {value}.wav: {error}"),
+                    }
+                }
+                None => println!("nothing recorded for {value}.wav"),
+            },
             "fps" => {
                 let frames = cpu.host.draw.frames + cpu.host.glide.as_ref().map_or(0, |glide| glide.frames);
                 let (last_frames, last_time) = std::mem::replace(&mut cpu.host.script.fps_mark, (frames, Instant::now()));

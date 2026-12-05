@@ -500,6 +500,8 @@ pub struct Settings {
     /// How many times 640x480 3D is drawn at, from 1 to 6.
     pub scale: u32,
     pub fullscreen: bool,
+    /// Whether each picture waits for the display's refresh, so none is torn.
+    pub vsync: bool,
     /// Whether Glide is drawn by the processor instead of the graphics card.
     pub processor: bool,
     /// Anisotropic filtering on the graphics card: 1 (off), 2, 4, 8 or 16.
@@ -594,8 +596,8 @@ pub fn anisotropy_step(wanted: u32) -> u32 {
     [16, 8, 4, 2].into_iter().find(|&step| wanted >= step).unwrap_or(1)
 }
 
-/// Reads `[folder] [--scale=N] [--fullscreen] [--drawing=processor|card] [--renderer=NAME] [--language=NAME] [--mod-off=NAME]
-/// [--mod-on=NAME] [--mod=NAME:VALUE] [--play] [game switches]`. `--mod-off` picks a row's
+/// Reads `[folder] [--scale=N] [--fullscreen] [--vsync=on|off] [--drawing=processor|card] [--renderer=NAME] [--language=NAME]
+/// [--mod-off=NAME] [--mod-on=NAME] [--mod=NAME:VALUE] [--play] [game switches]`. `--mod-off` picks a row's
 /// first value and `--mod-on` its second; `--mod=` takes a value's name or number.
 fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
     let has = |wanted: &str| arguments.iter().any(|argument| argument.eq_ignore_ascii_case(wanted));
@@ -605,6 +607,7 @@ fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
         folder: arguments.iter().find(|argument| !argument.starts_with("--")).cloned().unwrap_or_else(|| default_folder(game)),
         scale: scale.unwrap_or(DEFAULT_SCALE).clamp(1, 6),
         fullscreen: has("--fullscreen"),
+        vsync: !has("--vsync=off"),
         processor: has("--drawing=processor"),
         anisotropy: arguments.iter().find_map(|argument| argument.strip_prefix("--anisotropy=")?.parse().ok()).map_or(DEFAULT_ANISOTROPY, anisotropy_step),
         xdg: host::launcher::xdg_on(),
@@ -699,6 +702,10 @@ pub fn run(game: &'static Game) {
     report_crashes(game.title);
     let mut settings = settings_from_arguments(game, &arguments);
     host::launcher::snapshot(game, &settings);
+    // `--speaker-test` plays on each speaker instead of starting the game.
+    if arguments.iter().any(|argument| argument.eq_ignore_ascii_case("--speaker-test")) {
+        std::process::exit(host::launcher::speaker_test(game));
+    }
     // The port's keys as the player set them, with or without the launcher.
     host::launcher::load_hotkeys(game);
     if host::launcher::wanted(&arguments) {
@@ -723,6 +730,10 @@ pub fn run(game: &'static Game) {
     std::env::set_var("RECOMP_SCALE", settings.scale.to_string());
     if settings.fullscreen {
         std::env::set_var("RECOMP_FULLSCREEN", "1");
+    }
+    // Only ever set: the player's own RECOMP_NO_VSYNC wins, as it does for tests.
+    if !settings.vsync {
+        std::env::set_var("RECOMP_NO_VSYNC", "1");
     }
     if std::env::var_os("RECOMP_ANISOTROPY").is_none() {
         std::env::set_var("RECOMP_ANISOTROPY", settings.anisotropy.to_string());

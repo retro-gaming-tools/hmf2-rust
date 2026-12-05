@@ -11,6 +11,9 @@ use crate::sys;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::Mutex;
 
+mod speakers;
+pub use speakers::run as speaker_test;
+
 type Pointer = *mut c_void;
 
 const INIT_VIDEO: u32 = 0x20;
@@ -206,7 +209,7 @@ pub(crate) fn note(text: &str) {
 
 fn note_settings(game: &Game, settings: &Settings) {
     let renderer = game.renderers.get(settings.renderer).map_or("the game's only one", |(_, label)| *label);
-    note(&format!("game {:?}, renderer {renderer}, scale {}, fullscreen {}, 3D on the processor {}", settings.folder, settings.scale, settings.fullscreen, settings.processor));
+    note(&format!("game {:?}, renderer {renderer}, scale {}, fullscreen {}, vsync {}, 3D on the processor {}", settings.folder, settings.scale, settings.fullscreen, settings.vsync, settings.processor));
 }
 
 /// Why SDL couldn't do what was asked.
@@ -254,6 +257,9 @@ enum Row {
     SkipLauncher,
     /// Opens the page where the port's own keys are chosen.
     Hotkeys,
+    /// Opens the speaker test (`speakers`), on the advanced page: this port
+    /// has surround sound.
+    SpeakerTest,
     /// Opens the page of settings most players should leave alone.
     Advanced,
     /// Leaves that page.
@@ -513,6 +519,16 @@ impl Sdl {
         unsafe { (self.set_scale)(self.renderer, SMALL, SMALL) };
         self.write(x / SMALL, y / SMALL, text, colour);
         unsafe { (self.set_scale)(self.renderer, 1.0, 1.0) };
+    }
+
+    /// A line of a row: at full size, at 3/4 when only that holds it whole, and of a still
+    /// longer one its end.
+    fn write_whole(&self, x: f32, y: f32, text: &str, colour: (u8, u8, u8)) {
+        if text.chars().count() <= LONGEST_TEXT {
+            self.write(x, y, text, colour);
+        } else {
+            self.write_small(x, y + 1.0, &shorten_to(text, SMALL_LONGEST), colour);
+        }
     }
 
     fn write_right(&self, y: f32, text: &str, colour: (u8, u8, u8)) {
@@ -1295,11 +1311,6 @@ fn folder_warning(folder: &str) -> Option<[String; 2]> {
     }
 }
 
-/// The last characters of a long path, which are the telling part.
-fn shorten(text: &str) -> String {
-    shorten_to(text, LONGEST_TEXT)
-}
-
 /// The end of a text, at most `longest` characters, with "..." for the rest.
 fn shorten_to(text: &str, longest: usize) -> String {
     let count = text.chars().count();
@@ -1499,6 +1510,7 @@ fn settings_path_for(title: &str) -> Option<std::path::PathBuf> {
 fn load(game: &Game, settings: &mut Settings, arguments_gave_folder: bool) {
     let arguments_gave_renderer = std::env::args().any(|argument| argument.starts_with("--renderer="));
     let arguments_gave_language = std::env::args().any(|argument| argument.starts_with("--language="));
+    let arguments_gave_vsync = std::env::args().any(|argument| argument.starts_with("--vsync="));
     let beside = read_beside_program(game);
     let Some(text) = beside.or_else(|| settings_path(game).and_then(|path| std::fs::read_to_string(path).ok())) else { return };
     for line in text.lines() {
@@ -1507,6 +1519,7 @@ fn load(game: &Game, settings: &mut Settings, arguments_gave_folder: bool) {
             "folder" if !arguments_gave_folder && !value.trim().is_empty() => settings.folder = saved_folder(value.trim()),
             "scale" => settings.scale = value.trim().parse().unwrap_or(settings.scale).clamp(FIRST_SCALE, LAST_SCALE),
             "fullscreen" => settings.fullscreen = value.trim() == "1",
+            "vsync" if !arguments_gave_vsync => settings.vsync = value.trim() != "0",
             "skip_launcher" => settings.skip_launcher = value.trim() == "1",
             name if hotkeys::read_setting(name, value) => {}
             "drawing" if !std::env::args().any(|argument| argument.starts_with("--drawing=")) => settings.processor = value.trim() == "processor",
@@ -1533,11 +1546,10 @@ fn load(game: &Game, settings: &mut Settings, arguments_gave_folder: bool) {
     }
 }
 
-/// `text` (a settings file) with `mod.FILE=INDEX` in place of that mod's
-/// line, or added at the end.
-fn with_mod_choice(text: &str, file: &str, index: usize) -> String {
-    let key = format!("mod.{file}");
-    let line = format!("{key}={index}");
+/// `text` (a settings file) with `KEY=VALUE` in place of that key's line, or
+/// added at the end.
+fn with_setting(text: &str, key: &str, value: &str) -> String {
+    let line = format!("{key}={value}");
     let mut found = false;
     let mut lines: Vec<String> = text
         .lines()
@@ -1549,18 +1561,24 @@ fn with_mod_choice(text: &str, file: &str, index: usize) -> String {
     lines.join("\n") + "\n"
 }
 
-/// Keeps a mod's value chosen in the game (`host::set_mod_choice`) for the
-/// next start: in the settings file the launcher reads, beside the program
-/// or in SDL's settings folder, wherever the last start's settings are.
-pub(crate) fn save_mod_choice(title: &str, file: &str, index: usize) {
+/// Keeps a choice made in the game for the next start: in the settings file
+/// the launcher reads, beside the program or in SDL's settings folder,
+/// wherever the last start's settings are.
+pub(crate) fn save_setting(title: &str, key: &str, value: &str) {
     let beside = settings_beside_program().filter(|path| path.exists());
     let Some(path) = beside.or_else(|| settings_path_for(title)) else { return };
     let text = std::fs::read_to_string(&path).unwrap_or_else(|_| SETTINGS_HEADER.to_string());
-    let _ = std::fs::write(&path, with_mod_choice(&text, file, index));
+    let _ = std::fs::write(&path, with_setting(&text, key, value));
+}
+
+/// Keeps a mod's value chosen in the game (`host::set_mod_choice`) for the
+/// next start.
+pub(crate) fn save_mod_choice(title: &str, file: &str, index: usize) {
+    save_setting(title, &format!("mod.{file}"), &index.to_string());
 }
 
 fn save(game: &Game, settings: &Settings) {
-    let mut text = format!("{SETTINGS_HEADER}folder={}\nscale={}\nfullscreen={}\n", absolute(&settings.folder), settings.scale, settings.fullscreen as u8);
+    let mut text = format!("{SETTINGS_HEADER}folder={}\nscale={}\nfullscreen={}\nvsync={}\n", absolute(&settings.folder), settings.scale, settings.fullscreen as u8, settings.vsync as u8);
     text.push_str(&format!("drawing={}\n", if settings.processor { "processor" } else { "card" }));
     if let Some((_, label)) = game.renderers.get(settings.renderer) {
         text.push_str(&format!("renderer={label}\n"));
@@ -1626,6 +1644,7 @@ fn rows(game: &Game, settings: &Settings, advanced: bool) -> Vec<Row> {
     if XDG_OFFERED {
         more.push(Row::Files);
     }
+    more.push(Row::SpeakerTest);
     if advanced {
         more.push(Row::Back);
         return more;
@@ -1678,8 +1697,14 @@ fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), wa
     if advanced {
         let left = MARGIN + 4.0;
         sdl.write(left, FOLDER_TOP + 4.0, "Advanced settings", theme().text);
-        sdl.write(left, FOLDER_TOP + 17.0, "The defaults suit most machines.", theme().dim);
-        sdl.write(left, FOLDER_TOP + 30.0, "Change them if the game runs badly.", theme().dim);
+        // With nothing to set, as on Windows, there's no advice to give.
+        let [first, second] = if all.iter().all(|row| matches!(row, Row::SpeakerTest | Row::Back)) {
+            ["Try whether every speaker plays.", ""]
+        } else {
+            ["The defaults suit most machines.", "Change them if the game runs badly."]
+        };
+        sdl.write(left, FOLDER_TOP + 17.0, first, theme().dim);
+        sdl.write(left, FOLDER_TOP + 30.0, second, theme().dim);
     }
     for (index, row) in all.iter().enumerate() {
         let (top, height) = place(index, all.len(), advanced);
@@ -1694,7 +1719,7 @@ fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), wa
                 let [first, second] = path_lines(&absolute(&settings.folder));
                 sdl.write_small(left, top + 15.0, &first, theme().value);
                 sdl.write_small(left, top + 23.0, &second, theme().value);
-                sdl.write(left, top + 34.0, &shorten(&status.0), if status.1 { theme().good } else { theme().bad });
+                sdl.write_whole(left, top + 34.0, &status.0, if status.1 { theme().good } else { theme().bad });
             }
             Row::File => {
                 sdl.write(left, line, "Choose a disc image or game file", theme().text);
@@ -1741,10 +1766,11 @@ fn draw(sdl: &Sdl, game: &Game, settings: &Settings, status: &(String, bool), wa
                 let colour = if status.1 { theme().good } else { theme().dim };
                 sdl.write((WIDTH - label.len() as f32 * CHARACTER) / 2.0, line, label, colour);
             }
-            Row::Advanced | Row::Hotkeys | Row::Back | Row::Quit => {
+            Row::Advanced | Row::Hotkeys | Row::SpeakerTest | Row::Back | Row::Quit => {
                 let label = match row {
                     Row::Advanced => "Advanced settings...",
                     Row::Hotkeys => "Hotkeys...",
+                    Row::SpeakerTest => "Speaker test...",
                     Row::Back => "Back",
                     _ => "Quit",
                 };
@@ -1795,6 +1821,10 @@ static TAKING_PICTURE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// beside the run's other pictures, and the scripted run goes on without it.
 pub fn snapshot(game: &Game, settings: &Settings) {
     let Ok(script) = std::env::var("RECOMP_SCRIPT") else { return };
+    // `speakers:NAME` is the speaker test's page, saved the same way.
+    if let Some(name) = script.split_whitespace().find_map(|step| step.strip_prefix("speakers:")) {
+        speakers::picture(game, name);
+    }
     let Some(name) = script.split_whitespace().find_map(|step| step.strip_prefix("launcher:")) else { return };
     // Printed first, so that a run without a window can test the checks.
     let status = folder_status(game, &settings.folder, &settings.patch);
@@ -1823,6 +1853,7 @@ pub fn snapshot(game: &Game, settings: &Settings) {
         save_picture(&sdl, &format!("{name}-message"));
     }
     TAKING_PICTURE.store(false, std::sync::atomic::Ordering::Relaxed);
+    hotkeys_picture(&sdl, game, name);
     sdl.close();
 }
 
@@ -1944,12 +1975,20 @@ fn change(sdl: &Sdl, game: &Game, row: Row, step: i32, settings: &mut Settings, 
         Row::Files => settings.xdg = !settings.xdg,
         Row::SkipLauncher if ready => settings.skip_launcher = !settings.skip_launcher,
         Row::Hotkeys if step == 0 => hotkey_page(sdl, game),
+        Row::SpeakerTest if step == 0 => speakers::play(sdl, game, "back"),
         Row::Start if step == 0 && ready => return Some(true),
         Row::Quit if step == 0 => return Some(false),
         _ => {}
     }
     None
 }
+
+/// The hotkey page's texts, each short enough for its line at full size
+/// (`hotkey_texts_fit_the_screen`).
+const HOTKEYS_ABOUT: [&str; 2] = ["The keys this port adds.", "Move one that clashes with the game."];
+const HOTKEY_WAITING: &str = "Press a key or button";
+const HOTKEY_WAITING_HINT: &str = "Press a key or button, Esc/B: cancel";
+const HOTKEY_HINT: &str = "Enter: change  Del/X: none  Esc: back";
 
 /// The "Hotkeys..." page: one row per key the port adds, then "Reset to defaults" and
 /// "Back". Enter or a click on a row waits for the next key, which becomes that hotkey's;
@@ -2040,31 +2079,45 @@ fn hotkey_page(sdl: &Sdl, game: &Game) {
                 waiting = true;
             }
         }
-        sdl.background();
-        sdl.header(&game.title.to_uppercase(), game.version);
-        let left = MARGIN + 4.0;
-        sdl.write(left, FOLDER_TOP + 4.0, "Hotkeys", theme().text);
-        sdl.write(left, FOLDER_TOP + 17.0, "The keys this port adds, on keyboard or controller.", theme().dim);
-        sdl.write(left, FOLDER_TOP + 30.0, "Move one that clashes with the game.", theme().dim);
-        let keys = hotkeys::all();
-        for index in 0..count {
-            let (top, height) = place(index, count, true);
-            sdl.panel([MARGIN, top, WIDTH - 2.0 * MARGIN, height], index == selected);
-            let line = top + (height - CHARACTER) / 2.0;
-            if index < reset {
-                sdl.write(left, line, hotkeys::HOTKEYS[index].label, theme().text);
-                let value = if waiting && index == selected { "Press a key or button".to_string() } else { hotkeys::display_name(keys[index]) };
-                sdl.write_right(line, &value, theme().value);
-            } else {
-                let label = if index == reset { "Reset to defaults" } else { "Back" };
-                sdl.write((WIDTH - label.len() as f32 * CHARACTER) / 2.0, line, label, theme().text);
-            }
-        }
-        let hint = if waiting { "Press a key or pad button, Esc/B to cancel" } else { "Enter: change  Del/X: none  Esc: back" };
-        sdl.write((WIDTH - hint.len() as f32 * CHARACTER) / 2.0, HEIGHT - 20.0, hint, theme().dim);
+        draw_hotkeys(sdl, game, selected, waiting);
         unsafe { (sdl.present)(sdl.renderer) };
         unsafe { (sdl.delay)(FRAME_MILLISECONDS) };
     }
+}
+
+fn draw_hotkeys(sdl: &Sdl, game: &Game, selected: usize, waiting: bool) {
+    let count = hotkeys::HOTKEYS.len() + 2;
+    let reset = count - 2;
+    sdl.background();
+    sdl.header(&game.title.to_uppercase(), game.version);
+    let left = MARGIN + 4.0;
+    sdl.write(left, FOLDER_TOP + 4.0, "Hotkeys", theme().text);
+    sdl.write(left, FOLDER_TOP + 17.0, HOTKEYS_ABOUT[0], theme().dim);
+    sdl.write(left, FOLDER_TOP + 30.0, HOTKEYS_ABOUT[1], theme().dim);
+    let keys = hotkeys::all();
+    for index in 0..count {
+        let (top, height) = place(index, count, true);
+        sdl.panel([MARGIN, top, WIDTH - 2.0 * MARGIN, height], index == selected);
+        let line = top + (height - CHARACTER) / 2.0;
+        if index < reset {
+            sdl.write(left, line, hotkeys::HOTKEYS[index].label, theme().text);
+            let value = if waiting && index == selected { HOTKEY_WAITING.to_string() } else { hotkeys::display_name(keys[index]) };
+            sdl.write_right(line, &value, theme().value);
+        } else {
+            let label = if index == reset { "Reset to defaults" } else { "Back" };
+            sdl.write((WIDTH - label.len() as f32 * CHARACTER) / 2.0, line, label, theme().text);
+        }
+    }
+    let hint = if waiting { HOTKEY_WAITING_HINT } else { HOTKEY_HINT };
+    sdl.write((WIDTH - hint.len() as f32 * CHARACTER) / 2.0, HEIGHT - 20.0, hint, theme().dim);
+}
+
+/// The hotkey page waiting for a key, saved as NAME-hotkeys.png: its longest texts.
+fn hotkeys_picture(sdl: &Sdl, game: &Game, name: &str) {
+    TAKING_PICTURE.store(true, std::sync::atomic::Ordering::Relaxed);
+    draw_hotkeys(sdl, game, 0, true);
+    save_picture(sdl, &format!("{name}-hotkeys"));
+    TAKING_PICTURE.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn show(game: &Game, mut settings: Settings) -> Outcome {
@@ -2339,6 +2392,18 @@ pub fn show(game: &Game, mut settings: Settings) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotkey_texts_fit_the_screen() {
+        // A line centred, or from the left margin, stays inside the frame.
+        for line in HOTKEYS_ABOUT.into_iter().chain([HOTKEY_WAITING_HINT, HOTKEY_HINT]) {
+            assert!(line.len() as f32 * CHARACTER <= WIDTH - 2.0 * MARGIN, "{line:?}");
+        }
+        // A hotkey's name shares its row with the wait for its key.
+        for hotkey in hotkeys::HOTKEYS.iter() {
+            assert!(hotkey.label.len() + 1 + HOTKEY_WAITING.len() <= LONGEST_TEXT, "{}", hotkey.label);
+        }
+    }
 
     #[test]
     fn window_fits_the_screen() {

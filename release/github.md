@@ -2,23 +2,27 @@ FAKK 2 Recompiled: Heavy Metal: F.A.K.K. 2 (Ritual Entertainment, 2000) as a nat
 
 **You need your own copy of Heavy Metal: F.A.K.K. 2**: an installed game patched to 1.02 (any language), or its CD (with the UK or US patch 1.02 for a CD that needs it). No game data is included.
 
-## Changes in 0.5.3-beta
+## Changes in 0.6-beta
 
-- Shift and AltGr now count when you type in the game, so the console takes underscores, capitals and the other shifted characters.
-- The console is shown whole and where the game puts it: over the main menu it looked zoomed in, with only part of it on screen, and in a level the larger HUD moved parts of it.
-- Starting in fullscreen no longer shows the game for a moment as a window first, and the first pictures are placed for the full screen from the start.
-- A full diagonal push of the controller's left stick runs, where Julie only walked.
-- Straight ahead, back and sideways are easier to hold with the left stick: it moves diagonally only when pushed more than about 22 degrees off them, where a small push to the side was enough. The launcher's *Left stick* row on *Original* keeps the original's way.
-- Crouching with the controller no longer rolls by accident: Julie rolls only when the left stick is within about 30 degrees of straight left or right, and crawls forward or back otherwise, where a push a little to the side rolled. With *Left stick* on *Original* nothing changes.
-- The port's folders under your home folder no longer have a colon in their names (Linux, *Files kept*): `heavy-metal-f.a.k.k.-2-rust`. If you already have the folders with the colon, they stay in use, with everything in them.
+- All of the original's sound modes, set in the game's *Video / Audio* menu (the README explains each): the sound drivers *Software*, *EAX*, *EAX2* and *A3D*, the echo of the levels' rooms and caves (*Reverb On*), sounds placed all round you on headphones, four speakers (*Surround* and *Quad Speakers*), and lower sound quality (11 or 22 kHz, 8-bit). There is no 5.1, since the game has none.
+- A new installation starts with the *EAX2* driver, the echo on and 44 kHz. Settings from an earlier version keep *Software* with the echo off until you change them, and a saved 22 kHz, which had no effect before, becomes 44 once.
+- A speaker test, in the launcher's *Advanced settings* (now on Windows too) or with `--speaker-test`.
+- The echo, the 3D sound and the headphone sound are made by [OpenAL Soft](https://openal-soft.org/), which now comes with the port as a library of its own, with its licences, and with its source in each release.
+- VSync is now on by default, so no picture is torn; the frame rate then follows the screen, such as 60 frames a second on a 60 Hz screen instead of 90. The game's own `r_swapInterval` console setting does nothing.
+- **F7** turns VSync off and on while you play, with a short note saying which, and the choice is kept for the next start. The key can be moved on the launcher's *Hotkeys...* page, and `--vsync=off` or `--vsync=on` on the command line works too.
+- Linux desktops with scaling, such as 150%: the main menu is no longer split in two, and the game draws at the screen's own pixels instead of a smaller picture that the desktop stretches.
+- At 3840 x 2160 the menu's pointer reaches the whole menu: it stopped short of the right side, so that *NO* on the quit screen couldn't be clicked.
+- Launcher texts that ran off the window or lost their beginning are shown whole, such as on the *Hotkeys...* page.
+- Linux: the program needs glibc 2.34 or newer again. A change to the controller's left stick had made it ask for 2.35.
 
 The full history is in `CHANGELOG.md`.
 
 ## Downloads
 
-- `fakk2-rust-0.5.3-beta-windows-x64.zip`: unzip anywhere and start the program. Windows may warn that the program is from an unknown publisher, because it isn't code-signed: choose "More info", then "Run anyway".
-- `fakk2-rust-0.5.3-beta-linux-x64.AppImage`: make it executable and start it.
-- `fakk2-rust-0.5.3-beta-SHA256SUMS.txt`: checksums of both.
+- `fakk2-rust-0.6-beta-windows-x64.zip`: unzip anywhere and start the program. Windows may warn that the program is from an unknown publisher, because it isn't code-signed: choose "More info", then "Run anyway".
+- `fakk2-rust-0.6-beta-linux-x64.AppImage`: make it executable and start it.
+- `openal-soft-1.25.2.tar.bz2`: the unchanged source of the OpenAL Soft library that both programs come with (LGPL). You don't need it to play.
+- `fakk2-rust-0.6-beta-SHA256SUMS.txt`: checksums of these downloads.
 
 In the launcher, pick your game folder, CD or disc image, or drop it onto the window.
 

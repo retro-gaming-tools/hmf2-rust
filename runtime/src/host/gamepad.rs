@@ -158,12 +158,19 @@ fn axis_position(value: f32) -> u32 {
     (0x8000 as f32 + value.clamp(-1.0, 1.0) * 32767.0).round() as u32
 }
 
+/// How far the stick is from the centre. Not `f32::hypot`: that calls the C
+/// library's `hypotf`, which a program built against a newer glibc asks for in
+/// its 2.35 version, and the Linux program is to need 2.34 only.
+fn distance(x: f32, y: f32) -> f32 {
+    (x * x + y * y).sqrt()
+}
+
 /// The stick as one of eight directions of equal size, each axis fully pushed or
 /// centred. The engine takes each axis as an arrow key of its own, so given the
 /// stick as it is, anything past the dead zone beside straight ahead (about 11
 /// degrees at a full push) already moves diagonally; here it takes 22.5.
 fn eight_ways(x: f32, y: f32) -> [f32; 2] {
-    let tilt = x.hypot(y);
+    let tilt = distance(x, y);
     if tilt < DEAD_ZONE {
         return [0.0, 0.0];
     }
@@ -177,7 +184,7 @@ fn eight_ways(x: f32, y: f32) -> [f32; 2] {
 /// diagonal is a sideways roll. Only a stick within `ROLL_SECTOR` of straight
 /// sideways rolls (user, 2026-12-04: a push a little to the side rolled).
 fn crouched_ways(x: f32, y: f32) -> [f32; 2] {
-    let tilt = x.hypot(y);
+    let tilt = distance(x, y);
     if tilt < DEAD_ZONE {
         [0.0, 0.0]
     } else if y.abs() < tilt * ROLL_SECTOR.sin() {
@@ -208,7 +215,7 @@ pub fn joystick(pad: &Pad, menu: bool, runs: bool, crouched: bool, light_walks: 
     axes[0] = axis_position(across);
     axes[1] = axis_position(along);
     let mut buttons = pad.buttons & 0x7ff & !(1 << BUTTON_START);
-    let tilt = x.hypot(y);
+    let tilt = distance(x, y);
     if light_walks && runs && tilt >= DEAD_ZONE && tilt < WALK_TILT {
         buttons |= 1 << WALK_BUTTON;
     }

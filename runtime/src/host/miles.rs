@@ -11,17 +11,40 @@
 //! game's .wav files are PCM, 8 or 16 bits, mostly 22050 Hz mono) or MP3
 //! (music and speech), decoded once with symphonia and kept by the file's
 //! address, size and first bytes. 2D samples have a volume and a pan; 3D
-//! samples (the engine's positional sound, through a provider named "Miles
-//! Fast 2D Positional Audio", which the engine's `s_milesdriver software`
-//! accepts) get a volume from their distance to the listener and a pan from
-//! their direction, as Miles' own 2D positional provider did.
+//! samples (the engine's positional sound) get a volume from their distance to
+//! the listener and a pan from their direction, as Miles' own 2D positional
+//! provider did.
+//!
+//! The 3D providers are the original's five (`DRIVERS`), which the engine
+//! picks by name from `s_milesdriver`. They differ in the reverb: how loud
+//! each sample goes into the room the game sets (`room_send`). The room is one
+//! of the 26 EAX environments.
+//!
+//! 3D samples are rendered by OpenAL Soft (`recomp-audio3d`), and a second,
+//! one-channel stream of each goes into the room's reverb; both are added to
+//! the runtime's mix. What they're rendered for follows the driver and the
+//! game's speaker setting (`layout_for`): in plain stereo each sample is a
+//! stereo stream with those left and right levels, as it is; for headphones,
+//! four speakers and the matrix encoding it's one channel at one level, which
+//! OpenAL places by its direction. Four speakers add a pair of rear channels to
+//! the mix; music and 2D samples stay in front. Where a sample is and how it
+//! loops stays here, counted as for 2D samples; a stream is only the way it's
+//! heard, and a sample the game stops or changes gets a new one. Without
+//! OpenAL Soft the runtime's own mix plays them in stereo, with no reverb.
 //!
 //! Estimates, to compare with the original: volumes 0..127 are taken as
 //! linear, distance falloff is min/distance beyond the minimum distance and
 //! silence beyond the maximum, and "right" is up × forward (Miles' left-handed
 //! coordinates). `MASTER_LEVEL` keeps the sum of many samples from clipping.
+//! Of the reverb: the EAX environments' parameters stand for what the
+//! original's providers did, their levels are taken as linear, and with EAX and
+//! EAX 2 the way into the room falls off with the square root of the direct
+//! sound's falloff (a card made distant sounds more reverberant; its formula
+//! isn't known).
 
 use crate::cpu::{Cpu, GuestFn};
+use recomp_audio3d::{direction, right_of, Layout, Playback, Quality, Renderer, Room, Stream, ROOMS};
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -29,10 +52,24 @@ use std::sync::Arc;
 pub const MODULE: u32 = 0x7e10_0000;
 const MIX_RATE: f64 = 44_100.0;
 const MASTER_LEVEL: f32 = 0.6;
+/// What a sample OpenAL places for headphones is given against its level, so
+/// that it's about as loud as in stereo: OpenAL Soft's HRTF is about 2.6 dB
+/// quieter. Four speakers match without (the speaker modes' test measures
+/// both). Behind the listener, the matrix encoding is up to 3 dB louder, as
+/// the two rear speakers' sound adds up in each channel.
+const HEADPHONES_LEVEL: f32 = 1.35;
 const LISTENER: u32 = 0x7f00_0001;
-const PROVIDER: u32 = 0x7f00_0002;
-const PROVIDER_NAME: &str = "Miles Fast 2D Positional Audio";
+/// The handle of the first of `DRIVERS`; the others follow it.
+const FIRST_PROVIDER: u32 = 0x7f00_0100;
+/// The engine opens a second, software provider below 32.
 const MAX_SAMPLES: u32 = 64;
+/// EAX 1.0's level of reverb in each environment, 0 GENERIC to 25 PSYCHOTIC:
+/// the volume of the EAX provider's room after the engine sets one. The
+/// engine's own table, which it scales the software provider's reverb with
+/// (0x4f1dac in `fakk2.exe` 1.02), holds the same numbers.
+const EAX_VOLUME: [f32; 26] = [
+    0.5, 0.25, 0.417, 0.653, 0.208, 0.5, 0.403, 0.5, 0.5, 0.361, 0.5, 0.153, 0.361, 0.444, 0.25, 0.111, 0.111, 0.194, 1.0, 0.097, 0.208, 0.652, 1.0, 0.875, 0.139, 0.486,
+];
 const FIRST_SAMPLE: u32 = 0x7f01_0000;
 const SMP_FREE: u32 = 1;
 const SMP_DONE: u32 = 2;
@@ -50,6 +87,55 @@ struct Sound {
 impl Sound {
     fn frames(&self) -> usize {
         self.samples.len() / self.channels.max(1)
+    }
+}
+
+/// A 3D provider of the original, by what it does with the reverb.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Driver {
+    /// `s_milesdriver software`: the engine gives each sample its level in the
+    /// room as the preference "Effect volume".
+    #[default]
+    Software,
+    /// `dolby`, from the console: as software, always in matrix surround.
+    Dolby,
+    /// `eax`: the engine sets the room's level for all samples ("EAX effect
+    /// volume") and leaves each sample's share to its distance.
+    Eax,
+    /// `eax2`: the engine sets each sample's level into the room.
+    Eax2,
+    /// `a3d`: no reverb.
+    A3d,
+}
+
+/// The providers as they're enumerated. The engine takes the one whose name
+/// starts with what it looks for, so these are the names of the original's
+/// provider files.
+const DRIVERS: [(Driver, &str); 5] = [
+    (Driver::Software, "Miles Fast 2D Positional Audio"),
+    (Driver::Dolby, "Dolby Surround"),
+    (Driver::Eax, "Creative Labs EAX (TM)"),
+    (Driver::Eax2, "Creative Labs EAX 2 (TM)"),
+    (Driver::A3d, "Aureal A3D Interactive (TM)"),
+];
+
+fn driver_of(provider: u32) -> Option<(Driver, &'static str)> {
+    DRIVERS.get(provider.wrapping_sub(FIRST_PROVIDER) as usize).copied()
+}
+
+/// What the 3D samples are rendered for, by the driver and the game's speaker
+/// setting (`s_speaker_type`: 0 *Normal*, 1 *Headphones*, 2 from the console
+/// only, 3 the menu's *Surround*, 4 its *Quad*). The original's providers
+/// took 3 as four speakers and had no case for 4; the port plays four for both,
+/// and gives every driver headphones and four speakers (`docs/sound-modes.md`).
+fn layout_for(driver: Driver, speakers: u32) -> Layout {
+    match (driver, speakers) {
+        (Driver::Dolby, _) | (_, 2) => Layout::Matrix,
+        (_, 1) => Layout::Headphones,
+        (_, 3 | 4) => Layout::Quad,
+        // A3D cards placed sounds for two speakers or headphones themselves.
+        (Driver::A3d, _) => Layout::Headphones,
+        _ => Layout::Stereo,
     }
 }
 
@@ -72,16 +158,80 @@ struct Sample {
     /// Full volume up to `near`, silent beyond `far`.
     near: f32,
     far: f32,
+    /// Its level into the room, as the provider was last told: the software
+    /// providers' "Effect volume", or EAX 2's effects level.
+    reverb: Option<f32>,
 }
 
 impl Default for Sample {
     fn default() -> Sample {
-        Sample { sound: None, status: SMP_DONE, position: 0.0, loops: 1, loop_start: 0.0, loop_end: None, volume: 1.0, pan: 0.5, three_d: false, place: [0.0; 3], near: 1.0, far: 1.0e9 }
+        Sample { sound: None, status: SMP_DONE, position: 0.0, loops: 1, loop_start: 0.0, loop_end: None, volume: 1.0, pan: 0.5, three_d: false, place: [0.0; 3], near: 1.0, far: 1.0e9, reverb: None }
     }
+}
+
+/// The renderer of 3D samples, opened when the first one plays.
+#[derive(Default)]
+enum Spatial {
+    #[default]
+    Unopened,
+    OpenAl(Renderer),
+    /// OpenAL Soft couldn't be used: the runtime's own mix plays them.
+    Plain,
+}
+
+/// A 3D sample's stream in the renderer.
+struct Voice {
+    stream: Stream,
+    /// The stream into the room, once the sample has had a level there.
+    room: Option<Stream>,
+    /// The sound and loop the stream plays, and the sample's loop count and
+    /// position as the last block left them: a sample that differs has been
+    /// changed by the game, and gets a new stream.
+    sound: Arc<Vec<f32>>,
+    span: (usize, usize),
+    loops: u32,
+    at: f64,
+}
+
+impl Voice {
+    fn follows(&self, sample: &Sample) -> bool {
+        (sample.position, sample.loops, whole_span(sample)) == (self.at, self.loops, self.span) && sample.sound.as_ref().is_some_and(|sound| Arc::ptr_eq(&sound.samples, &self.sound))
+    }
+}
+
+/// `loop_span` of a sample's sound, in whole frames.
+fn whole_span(sample: &Sample) -> (usize, usize) {
+    let frames = sample.sound.as_ref().map_or(0, Sound::frames);
+    let (start, end) = loop_span(sample, frames as f64);
+    (start as usize, end as usize)
 }
 
 pub struct Miles {
     samples: HashMap<u32, Sample>,
+    spatial: Spatial,
+    voices: HashMap<u32, Voice>,
+    /// The loudest left, right, rear left and rear right of the 3D samples'
+    /// mix since the last `audio` script step.
+    peaks_3d: [f32; 4],
+    /// The highest level a sample went into the room with, since then.
+    peak_room: f32,
+    /// The open 3D provider.
+    driver: Driver,
+    /// The speaker setting it was last told (`AIL_set_3D_speaker_type`).
+    speakers: u32,
+    /// The layout the renderer was opened for, which a renderer that couldn't
+    /// be had differs from.
+    rendered_for: Layout,
+    /// The wave output's format, which the whole mix is brought down to: the
+    /// front pair's, and the rear pair's.
+    quality: [Quality; 2],
+    /// The EAX environment the game set; none until it sets one, which it
+    /// doesn't with the reverb off.
+    room: Option<usize>,
+    /// The room the renderer has.
+    renderer_room: Option<usize>,
+    /// The EAX provider's "EAX effect volume".
+    eax_volume: f32,
     next: u32,
     listener: [f32; 3],
     forward: [f32; 3],
@@ -90,13 +240,24 @@ pub struct Miles {
     cache: HashMap<(u32, u32, u64), Sound>,
     /// The guest's copies of the texts it asks for.
     error_text: u32,
-    provider_name: u32,
+    provider_names: [u32; DRIVERS.len()],
 }
 
 impl Default for Miles {
     fn default() -> Miles {
         Miles {
             samples: HashMap::new(),
+            spatial: Spatial::Unopened,
+            voices: HashMap::new(),
+            peaks_3d: [0.0; 4],
+            peak_room: 0.0,
+            driver: Driver::Software,
+            speakers: 0,
+            rendered_for: Layout::Stereo,
+            quality: Default::default(),
+            room: None,
+            renderer_room: None,
+            eax_volume: 0.0,
             next: FIRST_SAMPLE,
             listener: [0.0; 3],
             forward: [0.0, 0.0, 1.0],
@@ -104,7 +265,78 @@ impl Default for Miles {
             master: 1.0,
             cache: HashMap::new(),
             error_text: 0,
-            provider_name: 0,
+            provider_names: [0; DRIVERS.len()],
+        }
+    }
+}
+
+impl Miles {
+    /// What the 3D samples are rendered for now.
+    fn layout(&self) -> Layout {
+        layout_for(self.driver, self.speakers)
+    }
+
+    /// The channels the finished mix has: front left and right, and with four
+    /// speakers the rear pair.
+    pub fn channels(&self) -> u32 {
+        self.layout().channels() as u32
+    }
+
+    fn set_speakers(&mut self, speakers: u32) {
+        if speakers != self.speakers {
+            println!("mss32: speaker type {speakers}");
+            self.speakers = speakers;
+        }
+    }
+
+    /// `AIL_waveOutOpen`'s format.
+    fn set_quality(&mut self, rate: u32, bits: u32) {
+        self.quality = [Quality::new(rate, bits), Quality::new(rate, bits)];
+    }
+
+    /// Brings a block of the finished mix, its front and its rear pair, down to
+    /// the wave output's format.
+    pub fn bring_down(&mut self, front: &mut [f32], rear: &mut [f32]) {
+        self.quality[0].apply(front);
+        self.quality[1].apply(rear);
+    }
+
+    /// A provider is opened or closed: no room, as in a fresh one.
+    fn set_provider(&mut self, driver: Driver) {
+        self.driver = driver;
+        self.room = None;
+        self.eax_volume = 0.0;
+    }
+
+    /// `AIL_set_3D_room_type`: the EAX environment, which the EAX provider
+    /// starts at that environment's level.
+    fn set_room(&mut self, room: u32) {
+        let room = room as usize;
+        if room < ROOMS.len() {
+            if self.room != Some(room) {
+                println!("mss32: room {room} ({:?})", self.driver);
+            }
+            self.room = Some(room);
+            self.eax_volume = EAX_VOLUME[room];
+        }
+    }
+
+    /// `AIL_set_3D_sample_effects_level`. Only EAX 2 is told a level this way:
+    /// the EAX provider always gets -1, "by distance". EAX 2's provider takes
+    /// -1 as 1, and a level of 0.0001 or less as silence.
+    fn set_effects_level(&mut self, handle: u32, level: f32) {
+        if self.driver != Driver::Eax2 {
+            return;
+        }
+        let level = if (level + 1.0).abs() < 1e-3 { 1.0 } else if level > 1e-4 { level.min(1.0) } else { 0.0 };
+        self.samples.entry(handle).or_default().reverb = Some(level);
+    }
+
+    /// `AIL_set_3D_sample_preference` "Effect volume", the software providers'
+    /// level of a sample in the room.
+    fn set_effect_volume(&mut self, handle: u32, volume: f32) {
+        if matches!(self.driver, Driver::Software | Driver::Dolby) {
+            self.samples.entry(handle).or_default().reverb = Some(volume.clamp(0.0, 1.0));
         }
     }
 }
@@ -144,6 +376,24 @@ fn text(cpu: &mut Cpu, keep: fn(&mut Miles) -> &mut u32, value: &str) -> u32 {
     cpu.write_string(at, value);
     *keep(&mut cpu.host.miles) = at;
     at
+}
+
+/// `AIL_enumerate_3D_providers`: writes the next provider's handle and name,
+/// and moves `next` past it; 0 after the last.
+fn enumerate_providers(cpu: &mut Cpu) -> u32 {
+    let (next, provider, name) = (cpu.arg(0), cpu.arg(1), cpu.arg(2));
+    let index = cpu.r32(next) as usize;
+    let Some(&(_, text)) = DRIVERS.get(index) else { return 0 };
+    let mut at = cpu.host.miles.provider_names[index];
+    if at == 0 {
+        at = cpu.allocate(text.len() as u32 + 1);
+        cpu.write_string(at, text);
+        cpu.host.miles.provider_names[index] = at;
+    }
+    cpu.w32(next, index as u32 + 1);
+    cpu.w32(provider, FIRST_PROVIDER + index as u32);
+    cpu.w32(name, at);
+    1
 }
 
 fn f32_arg(cpu: &Cpu, index: u32) -> f32 {
@@ -320,14 +570,11 @@ fn gains(miles: &Miles, sample: &Sample) -> (f32, f32) {
         let pan = sample.pan.clamp(0.0, 1.0);
         return (level * (2.0 * (1.0 - pan)).min(1.0), level * (2.0 * pan).min(1.0));
     }
-    let to = [0, 1, 2].map(|i| sample.place[i] - miles.listener[i]);
-    let distance = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
-    if distance > sample.far {
+    let (to, distance, falloff) = heard(miles, sample);
+    if falloff == 0.0 {
         return (0.0, 0.0);
     }
-    let falloff = if distance <= sample.near { 1.0 } else { sample.near / distance };
-    let (f, u) = (miles.forward, miles.up);
-    let right = [u[1] * f[2] - u[2] * f[1], u[2] * f[0] - u[0] * f[2], u[0] * f[1] - u[1] * f[0]];
+    let right = right_of(miles.forward, miles.up);
     let length = (right[0] * right[0] + right[1] * right[1] + right[2] * right[2]).sqrt().max(1e-6);
     let side = if distance > 1e-3 { (to[0] * right[0] + to[1] * right[1] + to[2] * right[2]) / (distance * length) } else { 0.0 };
     // Fully to one side keeps a third on the other, as a 2D positional mix did.
@@ -336,6 +583,41 @@ fn gains(miles: &Miles, sample: &Sample) -> (f32, f32) {
     let left = (1.0 - pan * 2.0 / 3.0).min(1.0) * level;
     let right = (1.0 - (1.0 - pan) * 2.0 / 3.0).min(1.0) * level;
     (left, right)
+}
+
+/// Where a 3D sample is from the listener, how far, and what's left of its
+/// level at that distance.
+fn heard(miles: &Miles, sample: &Sample) -> ([f32; 3], f32, f32) {
+    let to = [0, 1, 2].map(|i| sample.place[i] - miles.listener[i]);
+    let distance = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
+    let falloff = if distance > sample.far {
+        0.0
+    } else if distance <= sample.near {
+        1.0
+    } else {
+        sample.near / distance
+    };
+    (to, distance, falloff)
+}
+
+/// A 3D sample's level into the room now, and that of its high frequencies
+/// relative to it. 0 without a room.
+fn room_send(miles: &Miles, sample: &Sample) -> (f32, f32) {
+    let Some(room) = miles.room.filter(|_| sample.three_d) else { return (0.0, 1.0) };
+    let (level, hf, by_card) = match miles.driver {
+        Driver::Software | Driver::Dolby => (sample.reverb.unwrap_or(0.0), 1.0, false),
+        Driver::Eax => (miles.eax_volume, 1.0, true),
+        // The effects level is both the level and the high frequencies' level
+        // on top of it, at the environment's own level (EAX 2's provider).
+        Driver::Eax2 => {
+            let level = sample.reverb.unwrap_or(1.0);
+            (level * ROOMS[room].gain, level, true)
+        }
+        Driver::A3d => (0.0, 1.0, false),
+    };
+    let (_, _, falloff) = heard(miles, sample);
+    let falloff = if by_card { falloff.sqrt() } else { falloff };
+    (level * falloff * sample.volume * miles.master * MASTER_LEVEL, hf)
 }
 
 /// How many playing samples last over 20 seconds (music), for the `audio` step.
@@ -366,18 +648,188 @@ fn set_loop_block(cpu: &mut Cpu) -> u32 {
     0
 }
 
-/// Adds every playing sample to the mix (stereo at 44100 Hz).
-pub fn mix(miles: &mut Miles, mix: &mut [f32], peak: &mut f32) {
+/// A renderer for a layout; for plain stereo when that one can't be had.
+fn open_renderer(layout: Layout) -> Spatial {
+    match Renderer::open(layout) {
+        Ok(renderer) => {
+            crate::runlog::line(&format!("3D sound: OpenAL {}, {layout:?}", renderer.version()));
+            Spatial::OpenAl(renderer)
+        }
+        Err(problem) if layout != Layout::Stereo => {
+            crate::runlog::line(&format!("3D sound: {problem}; playing it in plain stereo"));
+            open_renderer(Layout::Stereo)
+        }
+        Err(problem) => {
+            crate::runlog::line(&format!("3D sound: {problem}; the runtime's own mix plays it"));
+            Spatial::Plain
+        }
+    }
+}
+
+/// Closes every voice's streams.
+fn close_voices(renderer: &mut Renderer, voices: &mut HashMap<u32, Voice>) {
+    for (_, voice) in voices.drain() {
+        renderer.close(voice.stream);
+        if let Some(stream) = voice.room {
+            renderer.close(stream);
+        }
+    }
+}
+
+/// Gives every playing 3D sample a stream in the renderer, as the sample is
+/// before this block of the mix, and closes the others. A sample without one
+/// (OpenAL Soft couldn't be used) is left to the runtime's own mix.
+fn update_streams(miles: &mut Miles) {
+    let layout = miles.layout();
+    // The driver or the speaker setting changed: another renderer.
+    if let Spatial::OpenAl(renderer) = &mut miles.spatial {
+        if miles.rendered_for != layout {
+            close_voices(renderer, &mut miles.voices);
+            miles.spatial = Spatial::Unopened;
+        }
+    }
+    let placed_by_direction = match &miles.spatial {
+        Spatial::OpenAl(renderer) => renderer.layout() != Layout::Stereo,
+        _ => layout != Layout::Stereo,
+    };
+    let playing: Vec<(u32, [f32; 2], [f32; 3], (f32, f32))> = miles
+        .samples
+        .iter()
+        .filter(|(_, s)| s.three_d && s.status == SMP_PLAYING && s.sound.is_some())
+        .map(|(handle, s)| {
+            let (left, right) = gains(miles, s);
+            let placed = if layout == Layout::Headphones { HEADPHONES_LEVEL } else { 1.0 };
+            let level = s.volume * miles.master * MASTER_LEVEL * heard(miles, s).2 * placed;
+            let gains = if placed_by_direction { [level; 2] } else { [left, right] };
+            (*handle, gains, direction(heard(miles, s).0, miles.forward, miles.up), room_send(miles, s))
+        })
+        .collect();
+    if matches!(miles.spatial, Spatial::Unopened) && !playing.is_empty() {
+        miles.spatial = open_renderer(layout);
+        (miles.rendered_for, miles.renderer_room) = (layout, None);
+        // Plain stereo in its place takes other levels, from the next block.
+        if matches!(&miles.spatial, Spatial::OpenAl(renderer) if renderer.layout() != layout) {
+            return;
+        }
+    }
+    let Spatial::OpenAl(renderer) = &mut miles.spatial else { return };
+    let placed_by_direction = renderer.layout() != Layout::Stereo;
+    if miles.renderer_room != miles.room {
+        // At full level: how loud the room is, each sample's way into it says.
+        let room = miles.room.map(|room| Room { gain: 1.0, ..ROOMS[room] });
+        if let Err(problem) = renderer.set_room(room.as_ref()) {
+            println!("mss32: {problem}");
+        }
+        miles.renderer_room = miles.room;
+    }
+    // A sample that stopped, ended, was released or was changed loses its
+    // streams; resumed, it gets new ones from where it is.
+    let samples = &miles.samples;
+    miles.voices.retain(|handle, voice| {
+        let follows = samples.get(handle).is_some_and(|sample| sample.status == SMP_PLAYING && voice.follows(sample));
+        if !follows {
+            renderer.close(voice.stream);
+            if let Some(stream) = voice.room {
+                renderer.close(stream);
+            }
+        }
+        follows
+    });
+    for (handle, gains, direction, (send, hf)) in playing {
+        let sample = &miles.samples[&handle];
+        let Some(sound) = &sample.sound else { continue };
+        let span = whole_span(sample);
+        let playback = |gains| Playback { samples: sound.samples.clone(), channels: sound.channels, position: sample.position as usize, loops: sample.loops, span, gains };
+        let voice = match miles.voices.entry(handle) {
+            Entry::Occupied(voice) => {
+                let voice = voice.into_mut();
+                renderer.set_gains(voice.stream, gains);
+                if placed_by_direction {
+                    renderer.set_place(voice.stream, direction);
+                }
+                voice
+            }
+            Entry::Vacant(free) => {
+                let stream = if placed_by_direction {
+                    renderer.placed_stream(playback(gains), sound.rate as u32, direction)
+                } else {
+                    renderer.stream(playback(gains), sound.rate as u32)
+                };
+                match stream {
+                    Ok(stream) => free.insert(Voice { stream, room: None, sound: sound.samples.clone(), span, loops: sample.loops, at: sample.position }),
+                    Err(problem) => {
+                        println!("mss32: {problem}");
+                        continue;
+                    }
+                }
+            }
+        };
+        miles.peak_room = miles.peak_room.max(send);
+        match voice.room {
+            Some(stream) => {
+                renderer.set_gains(stream, [send; 2]);
+                renderer.set_room_hf(stream, hf);
+            }
+            None if send > 0.0 => match renderer.room_stream(playback([send; 2]), sound.rate as u32, hf) {
+                Ok(stream) => voice.room = Some(stream),
+                Err(problem) => println!("mss32: {problem}"),
+            },
+            None => {}
+        }
+    }
+}
+
+/// Adds the renderer's next block to the mix: to its front pair, and with four
+/// speakers to the rear pair too.
+fn render_streams(miles: &mut Miles, front: &mut [f32], rear: &mut [f32]) {
+    let Spatial::OpenAl(renderer) = &mut miles.spatial else { return };
+    let channels = renderer.layout().channels();
+    let mut rendered = vec![0.0; front.len() / 2 * channels];
+    renderer.render(&mut rendered);
+    for (at, frame) in rendered.chunks_exact(channels).enumerate() {
+        for (channel, &value) in frame.iter().enumerate() {
+            let pair = if channel < 2 { &mut *front } else { &mut *rear };
+            pair[at * 2 + channel % 2] += value;
+            miles.peaks_3d[channel] = miles.peaks_3d[channel].max(value.abs());
+        }
+    }
+}
+
+/// The 3D samples' loudest channels since the last call, what plays them, the
+/// layout, the provider and its room, for the `audio` step.
+pub fn report_3d(miles: &mut Miles) -> String {
+    let [left, right, rear_left, rear_right] = std::mem::take(&mut miles.peaks_3d);
+    let into_room = std::mem::take(&mut miles.peak_room);
+    let (driver, layout) = (miles.driver, miles.layout());
+    let room = miles.room.map_or("no room".to_string(), |room| format!("room {room}, into it {into_room:.3}"));
+    let output = format!("output {} Hz {}-bit", miles.quality[0].rate(), miles.quality[0].bits());
+    match &miles.spatial {
+        Spatial::Unopened => format!("no 3D sound yet, {layout:?}, {driver:?}, {room}, {output}"),
+        Spatial::OpenAl(renderer) => {
+            let rear = if renderer.layout() == Layout::Quad { format!(", rear left {rear_left:.3} right {rear_right:.3}") } else { String::new() };
+            format!("3D left {left:.3} right {right:.3}{rear} (OpenAL Soft, {:?}), {driver:?}, {room}, {output}", renderer.layout())
+        }
+        Spatial::Plain => format!("3D in the runtime's own mix, {layout:?}, {driver:?}, {room}, {output}"),
+    }
+}
+
+/// Adds every playing sample to the mix, stereo at 44100 Hz: `front`, and
+/// `rear`, as long, which only 3D samples with four speakers add to.
+pub fn mix(miles: &mut Miles, front: &mut [f32], rear: &mut [f32], peak: &mut f32) {
+    // The streams give this block before the samples are moved past it.
+    update_streams(miles);
+    render_streams(miles, front, rear);
     let handles: Vec<u32> = miles.samples.iter().filter(|(_, s)| s.status == SMP_PLAYING).map(|(h, _)| *h).collect();
     for handle in handles {
         let mut sample = miles.samples[&handle].clone();
         let Some(sound) = sample.sound.clone() else { continue };
+        let streamed = miles.voices.contains_key(&handle);
         let (left_gain, right_gain) = gains(miles, &sample);
         let frames = sound.frames() as f64;
         let step = sound.rate / MIX_RATE;
         let last = sound.channels - 1;
         let (start, end) = loop_span(&sample, frames);
-        for output in mix.chunks_exact_mut(2) {
+        for output in front.chunks_exact_mut(2) {
             if sample.loops != 1 && sample.position >= end {
                 if sample.loops > 1 {
                     sample.loops -= 1;
@@ -390,10 +842,17 @@ pub fn mix(miles: &mut Miles, mix: &mut [f32], peak: &mut f32) {
             }
             let at = sample.position as usize * sound.channels;
             let (left, right) = (sound.samples[at], sound.samples[at + last]);
-            output[0] += left * left_gain;
-            output[1] += right * right_gain;
+            if !streamed {
+                output[0] += left * left_gain;
+                output[1] += right * right_gain;
+            }
             *peak = peak.max(left.abs());
             sample.position += step;
+        }
+        // Where the stream has to be at the next block, unless the game
+        // changes the sample.
+        if let Some(voice) = miles.voices.get_mut(&handle) {
+            (voice.at, voice.loops) = (sample.position, sample.loops);
         }
         miles.samples.insert(handle, sample);
     }
@@ -402,22 +861,30 @@ pub fn mix(miles: &mut Miles, mix: &mut [f32], peak: &mut f32) {
 fn find(name: &str) -> Option<GuestFn> {
     super::table! { name;
         "_AIL_startup@0" 0 |_cpu| { 1 }
-        "_AIL_shutdown@0" 0 |cpu| { cpu.host.miles.samples.clear(); 0 }
+        "_AIL_shutdown@0" 0 |cpu| { cpu.host.miles.samples.clear(); cpu.host.miles.set_provider(Driver::Software); 0 }
         "_AIL_set_preference@8" 2 |_cpu| { 0 }
         "_AIL_last_error@0" 0 |cpu| { text(cpu, |m| &mut m.error_text, "") }
         "_AIL_waveOutOpen@16" 4 |cpu| {
             const DRIVER: u32 = 0x7f00_0010;
-            let (driver, wave) = (cpu.arg(0), cpu.arg(1));
+            let (driver, wave, format) = (cpu.arg(0), cpu.arg(1), cpu.arg(3));
             if driver != 0 { cpu.w32(driver, DRIVER); }
             if wave != 0 { cpu.w32(wave, 0); }
+            if format != 0 {
+                // A WAVEFORMATEX: the rate and the bits.
+                let quality = Quality::new(cpu.r32(format + 4), cpu.r16(format + 14) as u32);
+                println!("sound output: {} Hz, {}-bit", quality.rate(), quality.bits());
+                cpu.host.miles.set_quality(quality.rate(), quality.bits());
+            }
             super::audio::open_device(cpu);
             0
         }
         "_AIL_waveOutClose@4" 1 |_cpu| { 0 }
         "_AIL_digital_configuration@16" 4 |cpu| {
             let (rate, format, text) = (cpu.arg(1), cpu.arg(2), cpu.arg(3));
-            if rate != 0 { cpu.w32(rate, MIX_RATE as u32); }
-            if format != 0 { cpu.w32(format, 3); } // 16-bit stereo
+            let (hz, bits) = (cpu.host.miles.quality[0].rate(), cpu.host.miles.quality[0].bits());
+            if rate != 0 { cpu.w32(rate, hz); }
+            // Miles' DIG_F_STEREO_8 or DIG_F_STEREO_16.
+            if format != 0 { cpu.w32(format, if bits == 8 { 2 } else { 3 }); }
             if text != 0 { cpu.write_string(text, "Device: SDL"); }
             0
         }
@@ -477,29 +944,35 @@ fn find(name: &str) -> Option<GuestFn> {
             0
         }
 
-        "_AIL_enumerate_3D_providers@12" 3 |cpu| {
-            let (next, provider, name) = (cpu.arg(0), cpu.arg(1), cpu.arg(2));
-            if cpu.r32(next) != 0 {
-                return 0;
-            }
-            cpu.w32(next, 1);
-            cpu.w32(provider, PROVIDER);
-            let text = text(cpu, |m| &mut m.provider_name, PROVIDER_NAME);
-            cpu.w32(name, text);
-            1
+        "_AIL_enumerate_3D_providers@12" 3 |cpu| { enumerate_providers(cpu) }
+        "_AIL_open_3D_provider@4" 1 |cpu| {
+            let Some((driver, name)) = driver_of(cpu.arg(0)) else { return 1 };
+            crate::runlog::line(&format!("3D sound driver: {name}"));
+            cpu.host.miles.set_provider(driver);
+            0
         }
-        "_AIL_open_3D_provider@4" 1 |_cpu| { 0 }
-        "_AIL_close_3D_provider@4" 1 |_cpu| { 0 }
+        "_AIL_close_3D_provider@4" 1 |cpu| { cpu.host.miles.set_provider(Driver::Software); 0 }
         "_AIL_3D_provider_attribute@12" 3 |cpu| {
             let (name, value) = (cpu.string(cpu.arg(1)), cpu.arg(2));
             if value != 0 {
-                cpu.w32(value, if name == "Maximum supported samples" { MAX_SAMPLES } else { 0 });
+                let answer = match name.as_str() {
+                    "Maximum supported samples" => MAX_SAMPLES,
+                    "EAX effect volume" => cpu.host.miles.eax_volume.to_bits(),
+                    _ => 0,
+                };
+                cpu.w32(value, answer);
             }
             0
         }
-        "_AIL_set_3D_provider_preference@12" 3 |_cpu| { 0 }
-        "_AIL_set_3D_speaker_type@8" 2 |_cpu| { 0 }
-        "_AIL_set_3D_room_type@8" 2 |_cpu| { 0 }
+        "_AIL_set_3D_provider_preference@12" 3 |cpu| {
+            let (name, value) = (cpu.string(cpu.arg(1)), cpu.arg(2));
+            if value != 0 && name == "EAX effect volume" {
+                cpu.host.miles.eax_volume = f32::from_bits(cpu.r32(value)).clamp(0.0, 1.0);
+            }
+            0
+        }
+        "_AIL_set_3D_speaker_type@8" 2 |cpu| { let speakers = cpu.arg(1); cpu.host.miles.set_speakers(speakers); 0 }
+        "_AIL_set_3D_room_type@8" 2 |cpu| { let room = cpu.arg(1); cpu.host.miles.set_room(room); 0 }
         "_AIL_open_3D_listener@4" 1 |_cpu| { LISTENER }
         "_AIL_close_3D_listener@4" 1 |_cpu| { 0 }
         "_AIL_allocate_3D_sample_handle@4" 1 |cpu| { allocate(cpu, true) }
@@ -539,10 +1012,17 @@ fn find(name: &str) -> Option<GuestFn> {
             sample.near = near.max(1e-3);
             0
         }
-        "_AIL_set_3D_sample_effects_level@8" 2 |_cpu| { 0 }
+        "_AIL_set_3D_sample_effects_level@8" 2 |cpu| { let (handle, level) = (cpu.arg(0), f32_arg(cpu, 1)); cpu.host.miles.set_effects_level(handle, level); 0 }
         "_AIL_set_3D_sample_obstruction@8" 2 |_cpu| { 0 }
         "_AIL_set_3D_sample_occlusion@8" 2 |_cpu| { 0 }
-        "_AIL_set_3D_sample_preference@12" 3 |_cpu| { 0 }
+        "_AIL_set_3D_sample_preference@12" 3 |cpu| {
+            let (handle, name, value) = (cpu.arg(0), cpu.string(cpu.arg(1)), cpu.arg(2));
+            if value != 0 && name == "Effect volume" {
+                let volume = f32::from_bits(cpu.r32(value));
+                cpu.host.miles.set_effect_volume(handle, volume);
+            }
+            0
+        }
         "_AIL_3D_sample_attribute@12" 3 |cpu| { let value = cpu.arg(2); if value != 0 { cpu.w32(value, 0); } 0 }
         "_AIL_set_3D_position@16" 4 |cpu| {
             let (object, place) = (cpu.arg(0), [f32_arg(cpu, 1), f32_arg(cpu, 2), f32_arg(cpu, 3)]);
@@ -630,6 +1110,296 @@ mod tests {
         assert_eq!(gains(&miles, &beyond), (0.0, 0.0));
     }
 
+    /// Needs OpenAL Soft, which the build image of a port with 3D sound has.
+    /// The runtime's only test that opens a renderer, since OpenAL's current
+    /// context belongs to the whole process.
+    #[test]
+    fn openal_soft_plays_3d_samples_as_the_plain_mix_does() {
+        // At the mix rate, so that nothing is resampled.
+        let tone: Vec<f32> = (0..400).map(|at| ((at % 40) as f32 - 20.0) / 40.0).collect();
+        let sound = Sound { samples: Arc::new(tone), channels: 1, rate: MIX_RATE };
+        // To the right, looping its second half twice more.
+        let sample = Sample { sound: Some(sound), status: SMP_PLAYING, loops: 3, loop_start: 200.0, three_d: true, place: [5.0, 0.0, 3.0], near: 2.0, far: 100.0, ..Sample::default() };
+        let play = |spatial: Spatial| {
+            let mut miles = Miles { spatial, ..Miles::default() };
+            miles.samples.insert(FIRST_SAMPLE, sample.clone());
+            let mut out = Vec::new();
+            let mut peak = 0.0;
+            // Uneven blocks, as the pump's are; stopped for one in between.
+            for (block, frames) in [100, 333, 7, 50, 260, 200, 100].into_iter().enumerate() {
+                let status = &mut miles.samples.get_mut(&FIRST_SAMPLE).unwrap().status;
+                if block == 3 {
+                    *status = SMP_STOPPED;
+                } else if *status == SMP_STOPPED {
+                    *status = SMP_PLAYING;
+                }
+                let mut part = vec![0.0; frames * 2];
+                mix(&mut miles, &mut part, &mut vec![0.0; frames * 2], &mut peak);
+                out.extend(part);
+            }
+            (out, peak, miles)
+        };
+        let (plain, plain_peak, _) = play(Spatial::Plain);
+        let (openal, openal_peak, mut miles) = play(open_renderer(Layout::Stereo));
+        assert!(matches!(miles.spatial, Spatial::OpenAl(_)), "OpenAL Soft opens");
+        // The stopped block, from frame 440, may hold the end of the closed
+        // stream: the few frames it had taken, fading.
+        let stopped = 440..490;
+        for (at, (want, got)) in plain.iter().zip(&openal).enumerate() {
+            assert!(stopped.contains(&(at / 2)) || (want - got).abs() < 1e-3, "frame {} side {}: {got} for {want}", at / 2, at % 2);
+        }
+        assert_eq!(openal_peak, plain_peak);
+        let [left, right, ..] = miles.peaks_3d;
+        assert!(right > left && left > 0.0, "{left} {right}");
+        assert_eq!(miles.samples[&FIRST_SAMPLE].status, SMP_DONE, "400 frames and twice 200 more");
+        let step = |miles: &mut Miles, part: &mut [f32]| mix(miles, part, &mut vec![0.0; part.len()], &mut 0.0);
+        step(&mut miles, &mut [0.0; 400]);
+        assert!(miles.voices.is_empty());
+        // Started again, it gets a new stream from the beginning.
+        let again = miles.samples.get_mut(&FIRST_SAMPLE).unwrap();
+        (again.status, again.position, again.loops) = (SMP_PLAYING, 0.0, 1);
+        let mut part = vec![0.0; 200];
+        step(&mut miles, &mut part);
+        assert!(part.iter().any(|&s| s != 0.0) && miles.voices.len() == 1);
+        // Set elsewhere while playing, the stream starts over from there.
+        miles.samples.get_mut(&FIRST_SAMPLE).unwrap().position = 390.0;
+        let mut rest = vec![0.0; 400];
+        step(&mut miles, &mut rest);
+        assert!(rest[64 * 2..].iter().all(|&s| s == 0.0), "ten frames were left");
+        // A released sample's stream is closed.
+        miles.samples.insert(FIRST_SAMPLE + 1, sample.clone());
+        step(&mut miles, &mut [0.0; 20]);
+        assert_eq!(miles.voices.len(), 1);
+        miles.samples.remove(&(FIRST_SAMPLE + 1));
+        step(&mut miles, &mut [0.0; 20]);
+        assert!(miles.voices.is_empty());
+        drop(miles);
+        a_room_rings_after_its_sound();
+        speaker_modes_place_sounds();
+    }
+
+    /// A fifth of a second of noise from `place`, as the four channels of the
+    /// mix; the listener looks along +z with +x to the right. The noise is
+    /// white, or with each sample the mean of `smooth` of them, which takes the
+    /// high frequencies out.
+    fn placed(driver: Driver, speakers: u32, place: [f32; 3], smooth: usize) -> [Vec<f32>; 4] {
+        let mut seed = 7u32;
+        let white: Vec<f32> = (0..8_820 + smooth)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (seed >> 16) as f32 / 65_536.0 - 0.5
+            })
+            .collect();
+        let noise: Vec<f32> = white.windows(smooth).take(8_820).map(|part| part.iter().sum::<f32>() / smooth as f32).collect();
+        let sound = Sound { samples: Arc::new(noise), channels: 1, rate: MIX_RATE };
+        let mut miles = Miles::default();
+        miles.set_provider(driver);
+        miles.set_speakers(speakers);
+        miles.samples.insert(FIRST_SAMPLE, Sample { sound: Some(sound), status: SMP_PLAYING, three_d: true, place, near: 100.0, far: 200.0, ..Sample::default() });
+        let mut heard: [Vec<f32>; 4] = Default::default();
+        for _ in 0..20 {
+            let (mut front, mut rear) = (vec![0.0; 441 * 2], vec![0.0; 441 * 2]);
+            mix(&mut miles, &mut front, &mut rear, &mut 0.0);
+            for (channel, pair) in [(0, &front), (1, &front), (2, &rear), (3, &rear)] {
+                heard[channel].extend(pair.iter().skip(channel % 2).step_by(2));
+            }
+        }
+        assert!(matches!(&miles.spatial, Spatial::OpenAl(renderer) if renderer.layout() == layout_for(driver, speakers)), "{driver:?} {speakers}");
+        heard
+    }
+
+    /// Part of the one test that opens renderers.
+    fn speaker_modes_place_sounds() {
+        const AHEAD: [f32; 3] = [0.0, 0.0, 5.0];
+        const BEHIND: [f32; 3] = [0.0, 0.0, -5.0];
+        const RIGHT: [f32; 3] = [5.0, 0.0, 0.0];
+        let power = |channel: &[f32]| channel.iter().map(|value| value * value).sum::<f32>();
+        let total = |heard: &[Vec<f32>; 4]| heard.iter().map(|channel| power(channel)).sum::<f32>();
+        // How alike two channels are: 1 the same, -1 one the other upside down.
+        let alike = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>() / (power(a) * power(b)).sqrt().max(1e-12);
+
+        // No mode is much louder or quieter than plain stereo, with a sound
+        // that is mostly below 3 kHz. (From behind, headphones take the high
+        // frequencies down, as ears do.)
+        const SMOOTH: usize = 8;
+        let stereo = total(&placed(Driver::Software, 0, AHEAD, SMOOTH));
+        let mut ratios = Vec::new();
+        for speakers in [1, 2, 4] {
+            for place in [AHEAD, RIGHT, BEHIND] {
+                ratios.push((speakers, place, total(&placed(Driver::Software, speakers, place, SMOOTH)) / stereo));
+            }
+        }
+        println!("of stereo's power ahead: {ratios:?}");
+        assert!(ratios.iter().all(|&(_, _, ratio)| (0.6..2.2).contains(&ratio)), "{ratios:?}");
+        let placed = |driver, speakers, place| placed(driver, speakers, place, 1);
+
+        // Headphones: a sound on the right reaches the right ear louder and
+        // earlier. So does A3D's *Normal*.
+        for (driver, speakers) in [(Driver::Software, 1), (Driver::A3d, 0)] {
+            let heard = placed(driver, speakers, RIGHT);
+            let (left, right) = (power(&heard[0]), power(&heard[1]));
+            assert!(right > 2.0 * left && left > 0.0, "{driver:?}: left {left}, right {right}");
+            let lag = (-60i32..=60)
+                .max_by(|&a, &b| {
+                    let at = |lag: i32| (100..4_000).map(|n| heard[1][n] * heard[0][(n as i32 + lag) as usize]).sum::<f32>();
+                    at(a).total_cmp(&at(b))
+                })
+                .unwrap();
+            assert!(lag > 10, "{driver:?}: the left ear is {lag} frames after the right");
+        }
+
+        // Four speakers, with both of the menu's entries.
+        for speakers in [3, 4] {
+            let ahead = placed(Driver::Software, speakers, AHEAD);
+            assert!(power(&ahead[0]) + power(&ahead[1]) > 4.0 * (power(&ahead[2]) + power(&ahead[3])));
+            let behind = placed(Driver::Eax2, speakers, BEHIND);
+            assert!(power(&behind[2]) + power(&behind[3]) > 4.0 * (power(&behind[0]) + power(&behind[1])));
+            let right = placed(Driver::A3d, speakers, RIGHT);
+            assert!(power(&right[1]) + power(&right[3]) > 4.0 * (power(&right[0]) + power(&right[2])));
+        }
+
+        // Matrix: in front both channels move together, behind against each
+        // other; nothing in the rear pair. `dolby` always plays it.
+        for (driver, speakers) in [(Driver::Software, 2), (Driver::Dolby, 0)] {
+            let ahead = placed(driver, speakers, AHEAD);
+            assert!(alike(&ahead[0], &ahead[1]) > 0.5, "{}", alike(&ahead[0], &ahead[1]));
+            let behind = placed(driver, speakers, BEHIND);
+            assert!(alike(&behind[0], &behind[1]) < -0.5, "{}", alike(&behind[0], &behind[1]));
+            assert_eq!(total(&behind), power(&behind[0]) + power(&behind[1]));
+        }
+
+        // Another setting while a sound plays: another renderer, and new streams.
+        let mut miles = Miles::default();
+        let sound = Sound { samples: Arc::new(vec![0.25; 44_100]), channels: 1, rate: MIX_RATE };
+        miles.samples.insert(FIRST_SAMPLE, Sample { sound: Some(sound), status: SMP_PLAYING, three_d: true, place: BEHIND, near: 100.0, far: 200.0, ..Sample::default() });
+        for (speakers, has_rear) in [(0, false), (4, true), (0, false)] {
+            miles.set_speakers(speakers);
+            assert_eq!(miles.channels(), if has_rear { 4 } else { 2 });
+            let (mut front, mut rear) = (vec![0.0; 2_000], vec![0.0; 2_000]);
+            mix(&mut miles, &mut front, &mut rear, &mut 0.0);
+            assert!(front.iter().chain(&rear).any(|&value| value != 0.0));
+            assert_eq!(rear.iter().any(|&value| value != 0.0), has_rear, "speaker type {speakers}");
+            assert_eq!(miles.voices.len(), 1);
+        }
+    }
+
+    #[test]
+    fn the_driver_and_the_speaker_setting_choose_the_layout() {
+        use Layout::{Headphones, Matrix, Quad, Stereo};
+        // Speaker types 0 to 4.
+        for (driver, wanted) in [
+            (Driver::Software, [Stereo, Headphones, Matrix, Quad, Quad]),
+            (Driver::Eax, [Stereo, Headphones, Matrix, Quad, Quad]),
+            (Driver::Eax2, [Stereo, Headphones, Matrix, Quad, Quad]),
+            (Driver::A3d, [Headphones, Headphones, Matrix, Quad, Quad]),
+            (Driver::Dolby, [Matrix; 5]),
+        ] {
+            assert_eq!([0, 1, 2, 3, 4].map(|speakers| layout_for(driver, speakers)), wanted, "{driver:?}");
+        }
+    }
+
+    /// What's heard of a tenth of a second of noise at the listener, one second
+    /// and more after it started: the loudest from there to a second and a half.
+    fn tail(driver: Driver, room: Option<u32>, level: Option<f32>) -> f32 {
+        let mut seed = 1u32;
+        let noise: Vec<f32> = (0..4_410)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (seed >> 16) as f32 / 65_536.0 - 0.5
+            })
+            .collect();
+        let sound = Sound { samples: Arc::new(noise), channels: 1, rate: MIX_RATE };
+        // A3D without a speaker setting renders for headphones.
+        let mut miles = Miles { spatial: open_renderer(layout_for(driver, 0)), rendered_for: layout_for(driver, 0), ..Miles::default() };
+        miles.set_provider(driver);
+        if let Some(room) = room {
+            miles.set_room(room);
+        }
+        miles.samples.insert(FIRST_SAMPLE, Sample { sound: Some(sound), status: SMP_PLAYING, three_d: true, reverb: level, ..Sample::default() });
+        let mut out = vec![0.0; 66_150 * 2];
+        for block in out.chunks_mut(441 * 2) {
+            mix(&mut miles, block, &mut [0.0; 441 * 2], &mut 0.0);
+        }
+        assert_eq!(miles.samples[&FIRST_SAMPLE].status, SMP_DONE);
+        out[44_100 * 2..].iter().fold(0.0, |peak, s| s.abs().max(peak))
+    }
+
+    /// Part of the one test that opens renderers.
+    fn a_room_rings_after_its_sound() {
+        const ROOM: u32 = 2;
+        const CAVE: u32 = 8;
+        let cave = tail(Driver::Software, Some(CAVE), Some(0.5));
+        assert!(cave > 1e-3, "{cave}");
+        let room = tail(Driver::Software, Some(ROOM), Some(0.5));
+        assert!(room < cave / 4.0, "a room's reverb {room} dies sooner than a cave's {cave}");
+        for (driver, level) in [(Driver::Eax, None), (Driver::Eax2, Some(0.5))] {
+            let heard = tail(driver, Some(CAVE), level);
+            assert!(heard > 1e-3, "{driver:?}: {heard}");
+        }
+        // The reverb off (no room is set), a level of 0, and A3D, which has none.
+        for (driver, room, level) in [(Driver::Software, None, Some(0.5)), (Driver::Eax2, Some(CAVE), Some(0.0)), (Driver::A3d, Some(CAVE), None)] {
+            let heard = tail(driver, room, level);
+            assert!(heard < 1e-5, "{driver:?}, room {room:?}: {heard}");
+        }
+    }
+
+    #[test]
+    fn each_driver_takes_its_own_level_into_the_room() {
+        let sound = Sound { samples: Arc::new(vec![0.0; 4]), channels: 1, rate: MIX_RATE };
+        // Four times the full-volume distance away.
+        let sample = Sample { sound: Some(sound), three_d: true, place: [0.0, 0.0, 8.0], near: 2.0, far: 100.0, ..Sample::default() };
+        let send = |driver: Driver, level: Option<f32>, effect: Option<f32>| {
+            let mut miles = Miles::default();
+            miles.set_provider(driver);
+            miles.set_room(5);
+            miles.samples.insert(FIRST_SAMPLE, sample.clone());
+            if let Some(level) = level {
+                miles.set_effects_level(FIRST_SAMPLE, level);
+            }
+            if let Some(effect) = effect {
+                miles.set_effect_volume(FIRST_SAMPLE, effect);
+            }
+            let (send, hf) = room_send(&miles, &miles.samples[&FIRST_SAMPLE]);
+            (send / MASTER_LEVEL, hf)
+        };
+        let near = |(send, hf): (f32, f32), want: (f32, f32)| assert!((send - want.0).abs() < 1e-5 && (hf - want.1).abs() < 1e-5, "{send} {hf} for {want:?}");
+        // Software: the engine's number, falling off as the direct sound does.
+        near(send(Driver::Software, None, Some(0.4)), (0.4 * 0.25, 1.0));
+        near(send(Driver::Software, Some(0.9), None), (0.0, 1.0));
+        // EAX: the room's level, whatever a sample is told.
+        near(send(Driver::Eax, Some(-1.0), Some(0.9)), (EAX_VOLUME[5] * 0.5, 1.0));
+        // EAX 2: the sample's level, also for the high frequencies on top.
+        near(send(Driver::Eax2, Some(0.5), None), (0.5 * ROOMS[5].gain * 0.5, 0.5));
+        near(send(Driver::Eax2, Some(-1.0), None), (ROOMS[5].gain * 0.5, 1.0));
+        near(send(Driver::Eax2, Some(0.000_05), None), (0.0, 0.0));
+        near(send(Driver::A3d, Some(0.5), Some(0.5)), (0.0, 1.0));
+    }
+
+    #[test]
+    fn the_engine_finds_each_provider_by_the_start_of_its_name() {
+        // What it looks for, for `s_milesdriver` software, dolby, eax, eax2 and
+        // a3d, comparing that many letters whatever their case.
+        let wanted = ["miles", "dolby", "Creative Labs EAX (TM)", "Creative Labs EAX 2", "Aureal A3D Interactive"];
+        for (index, want) in wanted.iter().enumerate() {
+            let found: Vec<Driver> = DRIVERS.iter().filter(|(_, name)| name.get(..want.len()).is_some_and(|start| start.eq_ignore_ascii_case(want))).map(|&(driver, _)| driver).collect();
+            assert_eq!(found, [DRIVERS[index].0], "{want}");
+        }
+        assert_eq!(driver_of(FIRST_PROVIDER + 3), Some(DRIVERS[3]));
+        assert_eq!(driver_of(LISTENER), None);
+    }
+
+    #[test]
+    fn a_new_provider_has_no_room_and_a_room_starts_at_its_level() {
+        let mut miles = Miles::default();
+        miles.set_provider(Driver::Eax);
+        miles.set_room(8);
+        assert_eq!((miles.room, miles.eax_volume), (Some(8), 0.5));
+        miles.set_room(26);
+        assert_eq!(miles.room, Some(8), "there are 26 environments");
+        miles.set_provider(Driver::Eax2);
+        assert_eq!((miles.room, miles.eax_volume), (None, 0.0));
+    }
+
     #[test]
     fn a_loop_starts_again_at_its_block_start() {
         // Four frames at the mix rate, looping from frame 2 to the end, for ever.
@@ -639,7 +1409,7 @@ mod tests {
         miles.samples.insert(FIRST_SAMPLE, sample.clone());
         let mut out = vec![0.0; 16];
         let mut peak = 0.0;
-        mix(&mut miles, &mut out, &mut peak);
+        mix(&mut miles, &mut out, &mut [0.0; 16], &mut peak);
         let played: Vec<f32> = out.chunks(2).map(|frame| frame[0] / (MASTER_LEVEL * 0.5 * 2.0)).collect();
         let expected = [0.1, 0.2, 0.3, 0.4, 0.3, 0.4, 0.3, 0.4];
         for (got, want) in played.iter().zip(expected) {
@@ -648,7 +1418,7 @@ mod tests {
         // Played once, it ends at the sound's end, not at the block.
         let mut once = Miles::default();
         once.samples.insert(FIRST_SAMPLE, Sample { loops: 1, ..sample });
-        mix(&mut once, &mut [0.0; 16], &mut peak);
+        mix(&mut once, &mut [0.0; 16], &mut [0.0; 16], &mut peak);
         assert_eq!(once.samples[&FIRST_SAMPLE].status, SMP_DONE);
     }
 }

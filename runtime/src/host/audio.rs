@@ -6,7 +6,7 @@ use crate::host::{ddraw, table};
 use crate::sys;
 use lewton::inside_ogg::OggStreamReader;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::time::Instant;
 
 const DS_OK: u32 = 0;
@@ -59,13 +59,14 @@ pub struct Audio {
     buffers: HashMap<u32, Buffer>,
     device_vtable: u32,
     buffer_vtable: u32,
-    stream: Pointer,
-    put_data: Option<unsafe extern "C" fn(Pointer, *const c_void, c_int) -> bool>,
+    output: Option<Output>,
     last_mix: Instant,
     music: Option<Music>,
     /// The loudest sample since the last `audio` script step, for headless checks.
     pub peak: f32,
     pub peak_music: f32,
+    /// The finished mix since the `record` script step, for the `wav` step.
+    pub record: Option<Recording>,
     /// The CD line's volume in the mixer, from 0 to `MIXER_MAXIMUM`, which
     /// scales the music as it did the CD's output.
     music_volume: u32,
@@ -77,16 +78,67 @@ impl Default for Audio {
             buffers: HashMap::new(),
             device_vtable: 0,
             buffer_vtable: 0,
-            stream: std::ptr::null_mut(),
-            put_data: None,
+            output: None,
             last_mix: Instant::now(),
             music: None,
             peak: 0.0,
             peak_music: 0.0,
+            record: None,
             // A game that never sets it plays its music as loud as the CD was.
             music_volume: MIXER_MAXIMUM,
         }
     }
+}
+
+/// The finished mix, as it goes to the sound device.
+#[derive(Default)]
+pub struct Recording {
+    pub channels: u32,
+    pub samples: Vec<f32>,
+}
+
+impl Recording {
+    /// Adds a block. One with another number of channels starts it again.
+    fn add(&mut self, channels: u32, block: &[f32]) {
+        if self.channels != channels {
+            (self.channels, self.samples) = (channels, Vec::new());
+        }
+        self.samples.extend_from_slice(block);
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.samples.len() as f64 / self.channels.max(1) as f64 / MIX_RATE
+    }
+
+    /// As a 16-bit WAV file, where 8-bit levels stay exact: each is a
+    /// multiple of 256.
+    pub fn wav(&self) -> Vec<u8> {
+        let (rate, channels) = (MIX_RATE as u32, self.channels.max(1));
+        let bytes = self.samples.len() as u32 * 2;
+        let mut file = Vec::with_capacity(44 + bytes as usize);
+        file.extend_from_slice(b"RIFF");
+        file.extend_from_slice(&(36 + bytes).to_le_bytes());
+        file.extend_from_slice(b"WAVEfmt ");
+        file.extend_from_slice(&16u32.to_le_bytes());
+        // PCM.
+        file.extend_from_slice(&1u16.to_le_bytes());
+        file.extend_from_slice(&(channels as u16).to_le_bytes());
+        file.extend_from_slice(&rate.to_le_bytes());
+        file.extend_from_slice(&(rate * 2 * channels).to_le_bytes());
+        file.extend_from_slice(&(2 * channels as u16).to_le_bytes());
+        file.extend_from_slice(&16u16.to_le_bytes());
+        file.extend_from_slice(b"data");
+        file.extend_from_slice(&bytes.to_le_bytes());
+        for value in &self.samples {
+            file.extend_from_slice(&((value * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes());
+        }
+        file
+    }
+}
+
+/// Two stereo pairs as four channels: front left and right, rear left and right.
+fn four(front: &[f32], rear: &[f32]) -> Vec<f32> {
+    front.chunks_exact(2).zip(rear.chunks_exact(2)).flat_map(|(front, rear)| [front[0], front[1], rear[0], rear[1]]).collect()
 }
 
 macro_rules! method {
@@ -99,36 +151,119 @@ fn buffer_mut<'a>(cpu: &'a mut Cpu, at: u32) -> &'a mut Buffer {
     cpu.host.audio.buffers.entry(at).or_default()
 }
 
-fn open_stream(audio: &mut Audio) {
+/// A stream of float samples to the system's default sound device, and what
+/// SDL says of that device.
+pub struct Output {
+    stream: Pointer,
+    put: unsafe extern "C" fn(Pointer, *const c_void, c_int) -> bool,
+    queued: unsafe extern "C" fn(Pointer) -> c_int,
+    destroy: unsafe extern "C" fn(Pointer),
+    /// The stream's channels.
+    pub channels: u32,
+    /// SDL's audio driver, such as `pipewire`, and the device's name.
+    pub driver: String,
+    pub device: String,
+    /// The channels and rate the system offered, before this stream asked for
+    /// its own.
+    pub offered: Option<(i32, i32)>,
+}
+
+impl Output {
+    /// Opens a stream of `channels` (2, or 4 for front and rear pairs); the
+    /// system fits it to the device's own speakers.
+    pub fn open(channels: u32) -> Result<Output, String> {
+        // SAFETY: each type is the one SDL3's headers give the name.
+        unsafe {
+            let library = sys::open_sdl();
+            if library.is_null() {
+                return Err("SDL3 couldn't be loaded".to_string());
+            }
+            let find = |name: &str| sys::symbol(library, name);
+            let error: unsafe extern "C" fn() -> *const c_char = std::mem::transmute(find("SDL_GetError"));
+            let problem = |what: &str| format!("{what}: {}", text(error()));
+            let init: unsafe extern "C" fn(u32) -> bool = std::mem::transmute(find("SDL_InitSubSystem"));
+            if !init(INIT_AUDIO) {
+                return Err(problem("SDL's sound didn't start"));
+            }
+            let format: unsafe extern "C" fn(u32, *mut [c_int; 3], *mut c_int) -> bool = std::mem::transmute(find("SDL_GetAudioDeviceFormat"));
+            let (mut spec, mut frames) = ([0; 3], 0);
+            let offered = format(PLAYBACK_DEVICE, &mut spec, &mut frames).then_some((spec[1], spec[2]));
+            let open: unsafe extern "C" fn(u32, *const [c_int; 3], Pointer, Pointer) -> Pointer = std::mem::transmute(find("SDL_OpenAudioDeviceStream"));
+            let resume: unsafe extern "C" fn(Pointer) -> bool = std::mem::transmute(find("SDL_ResumeAudioStreamDevice"));
+            let spec = [FORMAT_F32 as c_int, channels as c_int, MIX_RATE as c_int];
+            let stream = open(PLAYBACK_DEVICE, &spec, std::ptr::null_mut(), std::ptr::null_mut());
+            if stream.is_null() {
+                return Err(problem("no sound device opened"));
+            }
+            resume(stream);
+            let driver: unsafe extern "C" fn() -> *const c_char = std::mem::transmute(find("SDL_GetCurrentAudioDriver"));
+            let device_of: unsafe extern "C" fn(Pointer) -> u32 = std::mem::transmute(find("SDL_GetAudioStreamDevice"));
+            let name: unsafe extern "C" fn(u32) -> *const c_char = std::mem::transmute(find("SDL_GetAudioDeviceName"));
+            Ok(Output {
+                stream,
+                put: std::mem::transmute(find("SDL_PutAudioStreamData")),
+                queued: std::mem::transmute(find("SDL_GetAudioStreamQueued")),
+                destroy: std::mem::transmute(find("SDL_DestroyAudioStream")),
+                channels,
+                driver: text(driver()),
+                device: text(name(device_of(stream))),
+                offered,
+            })
+        }
+    }
+
+    pub fn put(&self, samples: &[f32]) {
+        unsafe { (self.put)(self.stream, samples.as_ptr() as *const c_void, std::mem::size_of_val(samples) as c_int) };
+    }
+
+    /// Bytes put and not yet taken by the device.
+    pub fn queued_bytes(&self) -> usize {
+        unsafe { (self.queued)(self.stream) }.max(0) as usize
+    }
+
+    /// One line for the log.
+    pub fn describe(&self) -> String {
+        let offered = match self.offered {
+            Some((channels, rate)) => format!("{channels} channels at {rate} Hz"),
+            None => "unknown".to_string(),
+        };
+        format!("SDL audio driver {}, device {:?}, the system offers {offered}", self.driver, self.device)
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        unsafe { (self.destroy)(self.stream) };
+    }
+}
+
+/// A C string from SDL, or nothing.
+unsafe fn text(at: *const c_char) -> String {
+    if at.is_null() {
+        return String::new();
+    }
+    CStr::from_ptr(at).to_string_lossy().into_owned()
+}
+
+fn open_stream(audio: &mut Audio, channels: u32) {
     if std::env::var_os("RECOMP_HEADLESS").is_some() {
         return;
     }
-    unsafe {
-        let library = sys::open_sdl();
-        if library.is_null() {
-            return;
+    match Output::open(channels) {
+        Ok(output) => {
+            let mixing = if channels == 4 { "four speakers" } else { "stereo" };
+            crate::runlog::line(&format!("sound: {}; mixing {mixing}", output.describe()));
+            audio.output = Some(output);
         }
-        let find = |name: &str| sys::symbol(library, name);
-        let init: unsafe extern "C" fn(u32) -> bool = std::mem::transmute(find("SDL_InitSubSystem"));
-        if !init(INIT_AUDIO) {
-            return;
-        }
-        let open: unsafe extern "C" fn(u32, *const [c_int; 3], Pointer, Pointer) -> Pointer = std::mem::transmute(find("SDL_OpenAudioDeviceStream"));
-        let resume: unsafe extern "C" fn(Pointer) -> bool = std::mem::transmute(find("SDL_ResumeAudioStreamDevice"));
-        let spec = [FORMAT_F32 as c_int, 2, MIX_RATE as c_int];
-        let stream = open(PLAYBACK_DEVICE, &spec, std::ptr::null_mut(), std::ptr::null_mut());
-        if !stream.is_null() {
-            resume(stream);
-            audio.stream = stream;
-            audio.put_data = Some(std::mem::transmute(find("SDL_PutAudioStreamData")));
-        }
+        Err(problem) => crate::runlog::line(&format!("sound: {problem}")),
     }
 }
 
 /// Opens the sound device for a sound library the runtime plays itself (Miles).
 pub fn open_device(cpu: &mut Cpu) {
-    if cpu.host.audio.stream.is_null() {
-        open_stream(&mut cpu.host.audio);
+    if cpu.host.audio.output.is_none() {
+        let channels = cpu.host.miles.channels();
+        open_stream(&mut cpu.host.audio, channels);
     }
 }
 
@@ -218,7 +353,7 @@ fn build_tables(cpu: &mut Cpu) {
     ]);
     cpu.host.audio.device_vtable = ddraw::build_vtable(cpu, "IDirectSound", 11, &device);
     cpu.host.audio.buffer_vtable = ddraw::build_vtable(cpu, "IDirectSoundBuffer", 21, &buffer);
-    open_stream(&mut cpu.host.audio);
+    open_device(cpu);
 }
 
 fn sample_at(cpu: &Cpu, buffer: &Buffer, frame: u32, channel: u32) -> f32 {
@@ -298,7 +433,10 @@ pub fn pump(cpu: &mut Cpu) {
         return;
     }
     cpu.host.audio.last_mix = now;
+    // The front speakers' pair, which gets everything, and the rear pair,
+    // which only 3D sound with four speakers does.
     let mut mix = vec![0f32; frames * 2];
+    let mut rear = vec![0f32; frames * 2];
     let mut peak = 0f32;
     let keys: Vec<u32> = cpu.host.audio.buffers.iter().filter(|(_, b)| b.playing && b.data != 0).map(|(k, _)| *k).collect();
     for key in keys {
@@ -306,7 +444,7 @@ pub fn pump(cpu: &mut Cpu) {
         mix_buffer(cpu, &mut buffer, &mut mix, &mut peak);
         cpu.host.audio.buffers.insert(key, buffer);
     }
-    super::miles::mix(&mut cpu.host.miles, &mut mix, &mut peak);
+    super::miles::mix(&mut cpu.host.miles, &mut mix, &mut rear, &mut peak);
     cpu.host.audio.peak = cpu.host.audio.peak.max(peak);
     let mut music_peak = 0f32;
     if let Some(mut music) = cpu.host.audio.music.take() {
@@ -320,11 +458,26 @@ pub fn pump(cpu: &mut Cpu) {
         }
     }
     cpu.host.audio.peak_music = cpu.host.audio.peak_music.max(music_peak);
-    if let Some(put) = cpu.host.audio.put_data {
+    // The game's quality settings, which in the original were the format of
+    // the output everything went to.
+    cpu.host.miles.bring_down(&mut mix, &mut rear);
+    let channels = cpu.host.miles.channels();
+    if channels == 4 {
+        mix = four(&mix, &rear);
+    }
+    if let Some(record) = &mut cpu.host.audio.record {
+        record.add(channels, &mix);
+    }
+    // Another speaker setting: a device stream with that many channels.
+    if cpu.host.audio.output.as_ref().is_some_and(|output| output.channels != channels) {
+        cpu.host.audio.output = None;
+        open_stream(&mut cpu.host.audio, channels);
+    }
+    if let Some(output) = &cpu.host.audio.output {
         for sample in &mut mix {
             *sample = sample.clamp(-1.0, 1.0);
         }
-        unsafe { put(cpu.host.audio.stream, mix.as_ptr() as *const c_void, (mix.len() * 4) as c_int) };
+        output.put(&mix);
     }
 }
 
@@ -520,7 +673,29 @@ pub fn find_mci(name: &str) -> Option<GuestFn> {
 
 #[cfg(test)]
 mod tests {
-    use super::music_gain;
+    use super::{four, music_gain, Recording};
+
+    #[test]
+    fn a_wav_keeps_the_eight_bit_levels() {
+        let mut recording = Recording::default();
+        recording.add(2, &[3.0 / 128.0, -1.0, 1.0, 0.0]);
+        let file = recording.wav();
+        assert_eq!((&file[..4], file.len(), file[22]), (&b"RIFF"[..], 44 + 8, 2));
+        let samples: Vec<i16> = file[44..].chunks(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect();
+        assert_eq!(samples, [3 * 256, -32768, 32767, 0]);
+    }
+
+    #[test]
+    fn four_speakers_are_front_then_rear_in_each_frame() {
+        let mix = four(&[0.1, 0.2, 0.3, 0.4], &[0.5, 0.6, 0.7, 0.8]);
+        assert_eq!(mix, [0.1, 0.2, 0.5, 0.6, 0.3, 0.4, 0.7, 0.8]);
+        let mut recording = Recording::default();
+        recording.add(2, &[0.0; 4]);
+        // Another number of channels starts again.
+        recording.add(4, &mix);
+        assert_eq!((recording.channels, recording.samples.len()), (4, 8));
+        assert_eq!(recording.wav()[22], 4);
+    }
 
     #[test]
     fn mixer_volume_scales_music_in_proportion() {
