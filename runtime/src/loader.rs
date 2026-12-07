@@ -12,6 +12,7 @@ const STACK_TOP: u32 = 0x7000_0000;
 const STACK_SIZE: u32 = 0x0040_0000;
 const THREAD_BLOCK: u32 = 0x7ffd_0000;
 /// Rust frames stand in for the guest's calls, so the host stack has to be deep.
+#[cfg(not(target_os = "macos"))]
 const HOST_STACK: usize = 512 * 1024 * 1024;
 
 /// DLLs Windows would start before the program, dependencies first. The others
@@ -694,7 +695,7 @@ fn game_commands_are_split_from_the_ports_options() {
     assert_eq!(split_game_commands(words("--window")), (words("--window"), Vec::new()));
 }
 
-/// Runs the game on a thread with a host stack deep enough for its calls.
+/// Runs the game with a host stack deep enough for its calls.
 pub fn run(game: &'static Game) {
     let (arguments, game_commands) = split_game_commands(std::env::args().skip(1).collect());
     host::launcher::choose_folders(game, &arguments);
@@ -805,8 +806,14 @@ pub fn run(game: &'static Game) {
         host::video::show_error(game.title, &text);
         std::process::exit(1);
     }
-    let thread = std::thread::Builder::new().stack_size(HOST_STACK).spawn(move || start(game, folder, switches, mods, command));
-    if thread.expect("couldn't start the game's thread").join().is_err() {
-        std::process::exit(1);
+    // SDL requires the main thread for its Cocoa window.
+    #[cfg(target_os = "macos")]
+    start(game, folder, switches, mods, command);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let thread = std::thread::Builder::new().stack_size(HOST_STACK).spawn(move || start(game, folder, switches, mods, command));
+        if thread.expect("couldn't start the game's thread").join().is_err() {
+            std::process::exit(1);
+        }
     }
 }

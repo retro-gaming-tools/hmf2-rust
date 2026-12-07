@@ -193,6 +193,24 @@ You need Docker, and nothing else.
 
 This builds an image with pinned tools (Rust, MinGW, SDL3, appimagetool), then the Windows zip and the Linux AppImage, into `dist/`.
 
+### Building on macOS
+
+You need Xcode Command Line Tools, Rust and SDL3. For 3D sound, install
+OpenAL Soft too. To use the libraries from Homebrew:
+
+```sh
+brew install sdl3 openal-soft
+cargo build --release --locked
+ln -sf "$(brew --prefix sdl3)/lib/libSDL3.0.dylib" target/release/
+ln -sf "$(brew --prefix openal-soft)/lib/libopenal.1.dylib" target/release/
+./target/release/fakk2-rust
+```
+
+Use Rust and libraries for the same architecture. The program looks for
+the libraries beside itself. Choose your patched copy of the game in the
+launcher as usual. The macOS build uses the system's legacy OpenGL context
+and has been tested on Apple Silicon.
+
 ## Checking the code against your game
 
     ./regenerate.sh /path/to/your/game

@@ -150,7 +150,7 @@ impl GlScreen {
         let software_renderer: unsafe extern "C" fn(Pointer) -> Pointer = symbol(library, "SDL_CreateSoftwareRenderer");
         let context = create_context(window);
         if context.is_null() {
-            println!("no OpenGL 3.3 here, so the processor draws");
+            println!("no OpenGL context here, so the processor draws");
             return None;
         }
         let made = (|| {
@@ -366,9 +366,16 @@ impl Video {
             if choice != "cpu" {
                 let set_attribute: unsafe extern "C" fn(c_int, c_int) -> bool = symbol(library, "SDL_GL_SetAttribute");
                 let destroy_window: unsafe extern "C" fn(Pointer) = symbol(library, "SDL_DestroyWindow");
-                set_attribute(GL_CONTEXT_MAJOR_VERSION, 3);
-                set_attribute(GL_CONTEXT_MINOR_VERSION, 3);
-                set_attribute(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_COMPATIBILITY);
+                // Cocoa's newer profiles omit the fixed-function calls the game uses.
+                if cfg!(target_os = "macos") {
+                    set_attribute(GL_CONTEXT_MAJOR_VERSION, 2);
+                    set_attribute(GL_CONTEXT_MINOR_VERSION, 1);
+                    set_attribute(GL_CONTEXT_PROFILE_MASK, 0);
+                } else {
+                    set_attribute(GL_CONTEXT_MAJOR_VERSION, 3);
+                    set_attribute(GL_CONTEXT_MINOR_VERSION, 3);
+                    set_attribute(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_COMPATIBILITY);
+                }
                 set_attribute(GL_DEPTH_SIZE, 24);
                 set_attribute(GL_STENCIL_SIZE, 8);
                 window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, flags | WINDOW_OPENGL);
@@ -614,7 +621,6 @@ impl Video {
                     (&screen.cover, screen.overlay, pixels)
                 });
                 target.present(screen.gl, (width, height), drawn);
-                (screen.gl.bind_framebuffer)(gl::FRAMEBUFFER, 0);
             }
             pixels = vec![0u8; (width * height * 3) as usize];
             (screen.gl.pixel_store)(gl::PACK_ALIGNMENT, 1);
@@ -817,6 +823,7 @@ struct GameTarget {
 }
 
 /// Looks each colour up in the gamma ramp, at texel centres.
+#[cfg(not(target_os = "macos"))]
 const GAMMA_FRAGMENT: &str = "#version 330 core
 uniform sampler2D u_picture;
 uniform sampler2D u_ramp;
@@ -828,6 +835,24 @@ float look(float value, int channel) {
 void main() {
     vec3 c = texture(u_picture, v_at).rgb;
     o_color = vec4(look(c.r, 0), look(c.g, 1), look(c.b, 2), 1.0);
+}
+";
+
+#[cfg(target_os = "macos")]
+const GAMMA_FRAGMENT: &str = "#version 120
+uniform sampler2D u_picture;
+uniform sampler2D u_ramp;
+varying vec2 v_at;
+float ramp_at(float value) {
+    return value * (255.0 / 256.0) + 0.5 / 256.0;
+}
+void main() {
+    vec3 c = texture2D(u_picture, v_at).rgb;
+    gl_FragColor = vec4(
+        texture2D(u_ramp, vec2(ramp_at(c.r), 0.5)).r,
+        texture2D(u_ramp, vec2(ramp_at(c.g), 0.5)).g,
+        texture2D(u_ramp, vec2(ramp_at(c.b), 0.5)).b,
+        1.0);
 }
 ";
 
@@ -848,8 +873,8 @@ fn interleave(ramp: &[u16]) -> Vec<u16> {
 }
 
 impl GameTarget {
-    unsafe fn new(gl: &Gl, width: i32, height: i32) -> Option<GameTarget> {
-        let program = match gl.program(gl::COVER_VERTEX, GAMMA_FRAGMENT, &[]) {
+    unsafe fn new(gl: &Gl, array: u32, width: i32, height: i32) -> Option<GameTarget> {
+        let program = match gl::cover_program(gl, GAMMA_FRAGMENT) {
             Ok(program) => program,
             Err(problem) => {
                 println!("no gamma program, so the game draws to the window: {problem}");
@@ -873,8 +898,6 @@ impl GameTarget {
         (gl.tex_image)(gl::TEXTURE_2D, 0, RGB16, 256, 1, 0, gl::RGB, UNSIGNED_SHORT, interleave(&identity_ramp()).as_ptr() as *const c_void);
         (gl.pixel_store)(gl::UNPACK_ALIGNMENT, 4);
         (gl.bind_texture)(gl::TEXTURE_2D, 0);
-        let mut array = 0;
-        (gl.gen_vertex_arrays)(1, &mut array);
         let target = GameTarget {
             framebuffer,
             color,
@@ -904,11 +927,8 @@ impl GameTarget {
         (gl.delete_textures)(1, &self.ramp);
     }
 
-    /// Draws the frame into the window's back buffer, letterboxed, and leaves
-    /// the game's OpenGL state as it was, with its frame buffer bound again.
-    /// Draws the game's frame to the window, letterboxed, and over it the
-    /// runtime's overlay (notes, the frame counter) when there is one: its
-    /// texture, the 640x480 surface's pixels, and the cover that draws it.
+    /// Draws the game's frame and overlay into the window's back buffer.
+    /// The caller binds the game's framebuffer again after swapping or reading pixels.
     unsafe fn present(&self, gl: &Gl, window: (i32, i32), overlay: Option<(&Cover, u32, *const c_void)>) {
         let mut saved = [0i32; 4];
         for (value, name) in saved.iter_mut().zip([gl::CURRENT_PROGRAM, gl::VERTEX_ARRAY_BINDING, gl::ACTIVE_TEXTURE, gl::ARRAY_BUFFER_BINDING]) {
@@ -961,7 +981,6 @@ impl GameTarget {
         (gl.bind_texture)(gl::TEXTURE_2D, bound[1] as u32);
         (gl.active_texture)(saved[2] as u32);
         (gl.pop_attrib)();
-        (gl.bind_framebuffer)(gl::FRAMEBUFFER, self.framebuffer);
     }
 
     unsafe fn set_ramp(&self, gl: &Gl, ramp: &[u16]) {
@@ -1048,9 +1067,13 @@ impl Video {
                         (&screen.cover, screen.overlay, pixels)
                     });
                     target.present(screen.gl, (width, height), drawn);
+                    // Cocoa needs the window framebuffer bound while swapping.
+                    (screen.swap)(self.window);
+                    (screen.gl.bind_framebuffer)(gl::FRAMEBUFFER, target.framebuffer);
                 }
+            } else {
+                unsafe { (screen.swap)(self.window) };
             }
-            unsafe { (screen.swap)(self.window) };
         }
         let now = Instant::now();
         self.present_time = (now - started).as_secs_f32() * 1000.0;
@@ -1072,7 +1095,7 @@ impl Video {
                     if let Some(old) = screen.target.take() {
                         old.delete(screen.gl);
                     }
-                    screen.target = GameTarget::new(screen.gl, width, height);
+                    screen.target = GameTarget::new(screen.gl, screen.cover.array, width, height);
                 }
             }
         }

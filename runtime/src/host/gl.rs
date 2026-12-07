@@ -58,6 +58,8 @@ pub const ALWAYS: u32 = 0x207;
 pub const TRIANGLES: u32 = 4;
 pub const ARRAY_BUFFER: u32 = 0x8892;
 pub const STREAM_DRAW: u32 = 0x88e0;
+#[cfg(target_os = "macos")]
+const STATIC_DRAW: u32 = 0x88e4;
 pub const FRAGMENT_SHADER: u32 = 0x8b30;
 pub const VERTEX_SHADER: u32 = 0x8b31;
 pub const COMPILE_STATUS: u32 = 0x8b81;
@@ -77,6 +79,21 @@ pub const TEXTURE1: u32 = 0x84c1;
 pub const RENDERER: u32 = 0x1f01;
 pub const VERSION: u32 = 0x1f02;
 
+// The legacy Cocoa context exposes these under their extension names.
+unsafe fn resolve(
+    address: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    name: &CStr,
+) -> *mut c_void {
+    #[cfg(target_os = "macos")]
+    let name = match name.to_bytes() {
+        b"glGenVertexArrays" => c"glGenVertexArraysAPPLE",
+        b"glBindVertexArray" => c"glBindVertexArrayAPPLE",
+        b"glBlitFramebuffer" => c"glBlitFramebufferEXT",
+        _ => name,
+    };
+    address(name.as_ptr())
+}
+
 macro_rules! functions {
     ($($field:ident $name:literal ($($argument:ty),*) $(-> $result:ty)?;)*) => {
         /// The OpenGL functions the runtime calls, from the window's context.
@@ -89,7 +106,8 @@ macro_rules! functions {
             pub unsafe fn load(address: unsafe extern "C" fn(*const c_char) -> *mut c_void) -> Option<Gl> {
                 Some(Gl {
                     $($field: {
-                        let found = address(concat!($name, "\0").as_ptr() as *const c_char);
+                        let name = CStr::from_bytes_with_nul_unchecked(concat!($name, "\0").as_bytes());
+                        let found = resolve(address, name);
                         if found.is_null() {
                             eprintln!("this OpenGL has no {}", $name);
                             return None;
@@ -276,7 +294,8 @@ impl Gl {
 
 /// One triangle that covers the whole target, from the vertex's number alone.
 /// `u_turn` puts the picture's first row at the top, for the window.
-pub const COVER_VERTEX: &str = "#version 330 core
+#[cfg(not(target_os = "macos"))]
+const COVER_VERTEX: &str = "#version 330 core
 uniform int u_turn;
 out vec2 v_at;
 void main() {
@@ -291,7 +310,8 @@ void main() {
 
 /// Copies a texture. With `u_key`, texels of the marker colour are left out,
 /// which is how 2D written to the frame buffer goes over 3D.
-pub const COVER_FRAGMENT: &str = "#version 330 core
+#[cfg(not(target_os = "macos"))]
+const COVER_FRAGMENT: &str = "#version 330 core
 uniform sampler2D u_picture;
 uniform int u_key;
 in vec2 v_at;
@@ -305,6 +325,43 @@ void main() {
 }
 ";
 
+#[cfg(target_os = "macos")]
+const COVER_VERTEX: &str = "#version 120
+attribute vec2 a_corner;
+uniform int u_turn;
+varying vec2 v_at;
+void main() {
+    vec2 corner = a_corner;
+    v_at = corner;
+    if (u_turn != 0) {
+        corner.y = 1.0 - corner.y;
+    }
+    gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+}
+";
+
+#[cfg(target_os = "macos")]
+const COVER_FRAGMENT: &str = "#version 120
+uniform sampler2D u_picture;
+uniform int u_key;
+varying vec2 v_at;
+void main() {
+    vec4 texel = texture2D(u_picture, v_at);
+    if (u_key != 0 && texel.r > 0.99 && texel.g < 0.01 && texel.b > 0.99) {
+        discard;
+    }
+    gl_FragColor = texel;
+}
+";
+
+pub(super) fn cover_program(gl: &Gl, fragment: &str) -> Result<u32, String> {
+    #[cfg(target_os = "macos")]
+    let attributes = &[c"a_corner"][..];
+    #[cfg(not(target_os = "macos"))]
+    let attributes = &[];
+    gl.program(COVER_VERTEX, fragment, attributes)
+}
+
 /// A program that draws one texture over the whole target.
 pub struct Cover {
     pub program: u32,
@@ -315,9 +372,29 @@ pub struct Cover {
 
 impl Cover {
     pub fn new(gl: &Gl) -> Result<Cover, String> {
-        let program = gl.program(COVER_VERTEX, COVER_FRAGMENT, &[])?;
+        let program = cover_program(gl, COVER_FRAGMENT)?;
         let mut array = 0;
-        unsafe { (gl.gen_vertex_arrays)(1, &mut array) };
+        unsafe {
+            (gl.gen_vertex_arrays)(1, &mut array);
+            // GLSL 1.20 has no gl_VertexID, so the triangle's corners live in a buffer.
+            #[cfg(target_os = "macos")]
+            {
+                let mut previous_array = 0;
+                let mut previous_buffer = 0;
+                (gl.get_integer)(VERTEX_ARRAY_BINDING, &mut previous_array);
+                (gl.get_integer)(ARRAY_BUFFER_BINDING, &mut previous_buffer);
+                let mut buffer = 0;
+                (gl.gen_buffers)(1, &mut buffer);
+                (gl.bind_vertex_array)(array);
+                (gl.bind_buffer)(ARRAY_BUFFER, buffer);
+                let corners = [[0.0f32, 0.0], [2.0, 0.0], [0.0, 2.0]];
+                (gl.buffer_data)(ARRAY_BUFFER, std::mem::size_of_val(&corners) as isize, corners.as_ptr().cast(), STATIC_DRAW);
+                (gl.enable_attribute)(0);
+                (gl.attribute_pointer)(0, 2, FLOAT, 0, 0, std::ptr::null());
+                (gl.bind_vertex_array)(previous_array as u32);
+                (gl.bind_buffer)(ARRAY_BUFFER, previous_buffer as u32);
+            }
+        }
         Ok(Cover { program, turn: gl.uniform(program, c"u_turn"), key: gl.uniform(program, c"u_key"), array })
     }
 
