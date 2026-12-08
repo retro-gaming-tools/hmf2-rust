@@ -1,4 +1,4 @@
-//! The parts of the runtime that differ between Linux and Windows.
+//! The parts of the runtime that differ by operating system.
 
 use std::ffi::{c_void, CString};
 
@@ -11,6 +11,10 @@ const MEMORY_SIZE: usize = 1 << 32;
 mod os {
     use super::*;
 
+    /// Beside the program first, then wherever the system finds it.
+    #[cfg(target_os = "macos")]
+    const LIBRARIES: [&str; 2] = ["@executable_path/libSDL3.0.dylib", "libSDL3.0.dylib"];
+    #[cfg(not(target_os = "macos"))]
     const LIBRARIES: [&str; 3] = ["./libSDL3.so.0", "libSDL3.so.0", "libSDL3.so"];
 
     pub fn open_sdl() -> Pointer {

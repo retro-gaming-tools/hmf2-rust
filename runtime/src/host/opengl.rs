@@ -234,6 +234,20 @@ pub fn scaled_frame(frame: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
     scaled(frame, (0, 0, frame.0, frame.1))
 }
 
+/// The part of a menu's frame that the menu fills: the box where `menu_rect`
+/// puts it. The window shows this part as large as fits, so a menu has no bars
+/// of the frame's shape around it, only those of its own 4:3 (user,
+/// 2026-12-07: a 16:9 or 21:9 frame on the Steam Deck's 1280x800 had bars on
+/// all four sides). None for a frame smaller than the box.
+fn menu_area(frame: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    if frame.0 < MENU.0 || frame.1 < MENU.1 {
+        return None;
+    }
+    let (box_x, box_y) = menu_box(frame);
+    let area = (box_x, box_y, MENU.0, MENU.1);
+    Some(scaled(frame, area).unwrap_or(area))
+}
+
 /// Where the engine's menu box starts in a frame, as OpenGL counts it (y from
 /// the bottom). The engine centres the box from the top left and rounds down,
 /// so on a frame of odd height the y here rounds up. With it rounded down, a
@@ -544,8 +558,12 @@ fn swap(cpu: &mut Cpu) -> u32 {
     // it to 0).
     super::pace_frames(cpu, FRAMES_PER_SECOND);
     super::ddraw::wait_for_refresh(cpu);
+    // With the console open nothing is scaled (`rectangle`), so the whole
+    // frame is shown.
+    let menu = MENU_FRAME.with(|menu| menu.get()) && !ConsoleWindow::shown(cpu);
     if let Some(video) = cpu.host.video.as_mut() {
-        video.swap_game_frame();
+        let part = menu.then(|| menu_area(video.drawable_size())).flatten();
+        video.swap_game_frame(part);
     }
     follow_f8(cpu);
     let shown = MENU_FRAME.with(|menu| menu.replace(false));
@@ -730,6 +748,22 @@ mod tests {
         // scaled box ends, 3360, and the box fills the frame's height.
         assert!(((2240.0 - left) / (right - left) * 3840.0 - 3360.0).abs() < 1e-6);
         assert!((bottom - 1320.0).abs() < 1e-6 && (top - 840.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_menu_area_is_the_scaled_box() {
+        use super::menu_area;
+        assert_eq!(menu_area((1920, 1080)), Some((240, 0, 1440, 1080)));
+        assert_eq!(menu_area((3440, 1440)), Some((760, 0, 1920, 1440)));
+        assert_eq!(menu_area((1680, 1050)), Some((140, 0, 1400, 1050)));
+        // Narrower than 4:3: the menu fills the width.
+        assert_eq!(menu_area((1280, 1024)), Some((0, 32, 1280, 960)));
+        // A 4:3 frame is all menu.
+        assert_eq!(menu_area((640, 480)), Some((0, 0, 640, 480)));
+        assert_eq!(menu_area((1600, 1200)), Some((0, 0, 1600, 1200)));
+        // No room to scale: the box as the game places it.
+        assert_eq!(menu_area((1280, 480)), Some((320, 0, 640, 480)));
+        assert_eq!(menu_area((512, 384)), None);
     }
 
     #[test]

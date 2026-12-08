@@ -14,7 +14,7 @@
 //! `ui_hud` flag (0x4df7b8, set by the `ui_hud` command at 0x40e010) is on,
 //! the client is active and no menu or console is up, and hides them
 //! otherwise. Until cgame has drawn a view in this level (its CalcFov ran:
-//! `hor_plus` calls `view_drawn`), the flag reads off for that call, so the
+//! `field_of_view` calls `view_drawn`), the flag reads off for that call, so the
 //! hiding branch runs. The flag is put back afterwards unless the game
 //! turned it on meanwhile (the UI frame runs no console commands, so a
 //! `ui_hud 0` can't arrive inside it).

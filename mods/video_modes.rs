@@ -6,8 +6,9 @@
 //! `ui_newvidmode`, six 4:3 sizes up to 1600 x 1200. When the engine reads
 //! that file (`FS_ReadFile`, 0x430df0), this adds wide sizes after the last
 //! of each, and the desktop's size when it isn't among them. An entry sets
-//! `r_mode -1` with `r_customwidth`/`r_customheight`, as the launcher's
-//! Resolution row does, and restarts the video at once (`vid_restart`): Apply
+//! `r_mode -1` with `r_customwidth`/`r_customheight` (the engine saves them in
+//! `fakk/config.cfg`, and the loader keeps a saved size instead of the screen's),
+//! and restarts the video at once (`vid_restart`): Apply
 //! restarts only when `r_mode`'s value changed, which it doesn't between two
 //! custom sizes (zone `video-modes`, 2026-11-27). `ui_newvidmode` only names the field, so the added entries use
 //! numbers from 20 up, which no `r_mode` has. The game's file isn't changed:
@@ -22,7 +23,13 @@ const MENU_FILE: &str = "ui/options.urc";
 const LAST_NAME: &str = "linkstring 9 \"1600 x 1200\"";
 const LAST_ENTRY: &str = "addpopup \"MENU\" \"1600 x 1200\"";
 /// The added sizes, besides the desktop's.
-const WIDE: [(u32, u32); 8] = [(1280, 720), (1600, 900), (1680, 1050), (1920, 1080), (1920, 1200), (2560, 1080), (2560, 1440), (3840, 2160)];
+/// 16:9, the 16:10 ones of the Steam Deck (1280 x 800) and of laptops and office
+/// screens, and the 21:9 ones (2560 x 1080, 3440 x 1440, 3840 x 1600, 5120 x 2160).
+const WIDE: [(u32, u32); 17] = [
+    (1280, 720), (1280, 800), (1440, 900), (1600, 900), (1680, 1050), (1920, 1080), (1920, 1200),
+    (2560, 1080), (2560, 1440), (2560, 1600), (2880, 1800), (3440, 1440), (3840, 1600), (3840, 2160),
+    (3840, 2400), (5120, 2160), (1920, 800),
+];
 /// The sizes the original list has.
 const LISTED: [(u32, u32); 6] = [(640, 480), (800, 600), (1024, 768), (1152, 864), (1280, 1024), (1600, 1200)];
 /// The first `ui_newvidmode` number of an added entry.
@@ -123,6 +130,22 @@ mod tests {
         let text = with_sizes(MENU, &[(1920, 1080)]).unwrap();
         assert!(text.contains("linkstring 9 \"1600 x 1200\"\r\nlinkstring 20 \"1920 x 1080\"\r\n\r\n}"));
         assert!(text.contains("set r_mode 9\"\r\naddpopup \"MENU\" \"1920 x 1080\" command \"set ui_newvidmode 20; set r_customwidth 1920; set r_customheight 1080; set r_mode -1; vid_restart\"\r\n//addpopup"));
+    }
+
+    #[test]
+    fn the_16_10_sizes_are_added() {
+        let sizes = added_sizes(None);
+        for size in [(1280, 800), (1440, 900), (1680, 1050), (1920, 1200), (2560, 1600), (2880, 1800), (3840, 2400)] {
+            assert!(sizes.contains(&size), "{size:?} is missing");
+        }
+    }
+
+    #[test]
+    fn the_21_9_sizes_are_added() {
+        let sizes = added_sizes(None);
+        for size in [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 2160)] {
+            assert!(sizes.contains(&size), "{size:?} is missing");
+        }
     }
 
     #[test]

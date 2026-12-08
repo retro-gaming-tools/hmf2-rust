@@ -11,20 +11,28 @@
 //!
 //! The full widening takes the 90 degrees of 4:3 to about 106 at 16:9, which
 //! stretches the sides when the camera turns (user, 2026-11-27: "fisheye").
-//! The launcher's *Field of view* row caps the horizontal angle: *100
-//! degrees* by default, which cuts a thin strip off the top and bottom at
-//! 16:9; *Full height* widens without a cap. A narrower view (zoom) is never
-//! capped, and 4:3 screens are unchanged.
+//! The launcher's *Field of view* row caps the horizontal angle. *Automatic*
+//! (the default, user 2026-12-06) picks the cap from the screen: 100 degrees up
+//! to 16:9, which cuts a thin strip off the top and bottom there, and more on
+//! wider screens (about 108 at 21:9), by the square root of the extra width,
+//! so an ultra-wide screen shows more at the sides without the full fisheye.
+//! The fixed values cap at that angle on every screen; *Full height* widens
+//! without a cap. A narrower view (zoom) is never capped, and 4:3 screens are
+//! unchanged. The file is named `field_of_view`, not `hor_plus`, so that the
+//! launcher's saved value (kept by file name and number) starts at *Automatic*
+//! for everyone.
 //!
-//! launcher-choice: Field of view = 90 degrees | 95 degrees | *100 degrees | 105 degrees | Full height
+//! launcher-choice-advanced: Field of view = *Automatic | 90 degrees | 95 degrees | 100 degrees | 105 degrees | Full height
 
 use crate::code::*;
 use recomp_runtime::{host, Cpu};
 
-/// The row's caps on the horizontal angle, in degrees; past the end, none.
+/// The row's caps on the horizontal angle, in degrees, after *Automatic*; past the end, none.
 const FOV_CAPS: [f64; 4] = [90.0, 95.0, 100.0, 105.0];
-/// The row's marked value (*100 degrees*).
-const FOV_DEFAULT: usize = 2;
+/// The row's marked value (*Automatic*).
+const FOV_DEFAULT: usize = 0;
+/// *Automatic*'s cap up to 16:9, in degrees.
+const AUTOMATIC_BASE: f64 = 100.0;
 
 /// The frame's width and height (`fakk2.exe`'s glconfig).
 const VIDEO_WIDTH: u32 = 0xb12868;
@@ -60,12 +68,28 @@ fn capped(wider: f64, fov_x: f32, cap: Option<f64>) -> f64 {
     wider.min(most / now).max(1.0)
 }
 
+/// *Automatic*'s cap: `AUTOMATIC_BASE` degrees up to 16:9, then the tangent of its
+/// half grows with the square root of how much wider the screen is than 16:9.
+fn automatic_cap(width: u32, height: u32) -> f64 {
+    let wider = if width == 0 || height == 0 { 1.0 } else { (width as f64 / height as f64 / (16.0 / 9.0)).max(1.0) };
+    ((AUTOMATIC_BASE / 2.0).to_radians().tan() * wider.sqrt()).atan().to_degrees() * 2.0
+}
+
+/// The cap in degrees for the row's `choice` (0 *Automatic*, then `FOV_CAPS`; past the end none).
+fn cap_for(choice: usize, width: u32, height: u32) -> Option<f64> {
+    match choice {
+        0 => Some(automatic_cap(width, height)),
+        n => FOV_CAPS.get(n - 1).copied(),
+    }
+}
+
 pub fn f_1202b4b0(cpu: &mut Cpu) {
     o_1202b4b0(cpu);
     // cgame is drawing a view of the level: the HUD may show (`first_view_hud`).
     crate::mods::first_view_hud::view_drawn();
-    let full = factor(cpu.r32(VIDEO_WIDTH), cpu.r32(VIDEO_HEIGHT));
-    let cap = FOV_CAPS.get(host::mod_choice(cpu, "hor_plus").unwrap_or(FOV_DEFAULT)).copied();
+    let (width, height) = (cpu.r32(VIDEO_WIDTH), cpu.r32(VIDEO_HEIGHT));
+    let full = factor(width, height);
+    let cap = cap_for(host::mod_choice(cpu, "field_of_view").unwrap_or(FOV_DEFAULT), width, height);
     let wider = capped(full, f32::from_bits(cpu.r32(REFDEF_FOV_X)), cap);
     if wider > 1.0 {
         for at in [REFDEF_FOV_X, REFDEF_FOV_Y] {
@@ -77,7 +101,27 @@ pub fn f_1202b4b0(cpu: &mut Cpu) {
 
 #[cfg(test)]
 mod tests {
-    use super::{capped, factor, widen};
+    use super::{automatic_cap, cap_for, capped, factor, widen};
+
+    #[test]
+    fn automatic_keeps_100_up_to_16_9_and_grows_on_wider_screens() {
+        assert!((automatic_cap(1920, 1080) - 100.0).abs() < 0.01);
+        assert!((automatic_cap(1280, 800) - 100.0).abs() < 0.01);
+        assert!((automatic_cap(1024, 768) - 100.0).abs() < 0.01);
+        let ultra = automatic_cap(3440, 1440);
+        assert!(ultra > 107.0 && ultra < 109.0, "{ultra}");
+        assert!(automatic_cap(5120, 1440) > ultra);
+        assert!((automatic_cap(0, 0) - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_rows_values_map_to_caps() {
+        assert_eq!(cap_for(1, 1920, 1080), Some(90.0));
+        assert_eq!(cap_for(3, 1920, 1080), Some(100.0));
+        assert_eq!(cap_for(4, 3440, 1440), Some(105.0));
+        assert_eq!(cap_for(5, 1920, 1080), None);
+        assert!(cap_for(0, 3440, 1440).unwrap() > 107.0);
+    }
 
     #[test]
     fn the_cap_limits_the_horizontal_angle() {

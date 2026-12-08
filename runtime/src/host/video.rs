@@ -24,7 +24,7 @@ const GL_CONTEXT_MINOR_VERSION: c_int = 18;
 const GL_CONTEXT_PROFILE_MASK: c_int = 20;
 /// FAKK 2 draws with OpenGL 1.x itself (`opengl.rs` passes its calls on), so
 /// the window's context is a compatibility one, which still has 3.3 for the
-/// runtime's own drawing.
+/// runtime's own drawing. macOS has no such context: there it's the legacy 2.1.
 const GL_CONTEXT_PROFILE_COMPATIBILITY: c_int = 2;
 const GL_DEPTH_SIZE: c_int = 6;
 const GL_STENCIL_SIZE: c_int = 7;
@@ -150,7 +150,7 @@ impl GlScreen {
         let software_renderer: unsafe extern "C" fn(Pointer) -> Pointer = symbol(library, "SDL_CreateSoftwareRenderer");
         let context = create_context(window);
         if context.is_null() {
-            println!("no OpenGL 3.3 here, so the processor draws");
+            println!("no OpenGL context here, so the processor draws");
             return None;
         }
         let made = (|| {
@@ -203,6 +203,16 @@ impl GlScreen {
             false
         };
         Some((screen, renderer, vsync))
+    }
+
+    /// Swaps the window's buffers and binds the game's frame buffer again, if it
+    /// has one. The caller leaves the window's own bound after drawing: Cocoa
+    /// needs it bound during the swap.
+    unsafe fn swap_window(&self, window: Pointer) {
+        (self.swap)(window);
+        if let Some(target) = self.target.as_ref() {
+            (self.gl.bind_framebuffer)(gl::FRAMEBUFFER, target.framebuffer);
+        }
     }
 
     /// Where the picture is in a window of this size: x, y, width and height.
@@ -366,9 +376,12 @@ impl Video {
             if choice != "cpu" {
                 let set_attribute: unsafe extern "C" fn(c_int, c_int) -> bool = symbol(library, "SDL_GL_SetAttribute");
                 let destroy_window: unsafe extern "C" fn(Pointer) = symbol(library, "SDL_DestroyWindow");
-                set_attribute(GL_CONTEXT_MAJOR_VERSION, 3);
-                set_attribute(GL_CONTEXT_MINOR_VERSION, 3);
-                set_attribute(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_COMPATIBILITY);
+                // Cocoa's newer profiles lack the fixed-function calls the game
+                // uses, so macOS gets 2.1 with no profile.
+                let (major, minor, profile) = if cfg!(target_os = "macos") { (2, 1, 0) } else { (3, 3, GL_CONTEXT_PROFILE_COMPATIBILITY) };
+                set_attribute(GL_CONTEXT_MAJOR_VERSION, major);
+                set_attribute(GL_CONTEXT_MINOR_VERSION, minor);
+                set_attribute(GL_CONTEXT_PROFILE_MASK, profile);
                 set_attribute(GL_DEPTH_SIZE, 24);
                 set_attribute(GL_STENCIL_SIZE, 8);
                 window = create_window(name.as_ptr(), WIDTH * WINDOW_SCALE, HEIGHT * WINDOW_SCALE, flags | WINDOW_OPENGL);
@@ -579,7 +592,7 @@ impl Video {
     fn present_gl(&mut self, picture: Picture, overlay: bool) {
         self.draw_gl(picture, overlay);
         if let Some(screen) = self.gl.as_ref() {
-            unsafe { (screen.swap)(self.window) };
+            unsafe { screen.swap_window(self.window) };
         }
     }
 
@@ -614,7 +627,6 @@ impl Video {
                     (&screen.cover, screen.overlay, pixels)
                 });
                 target.present(screen.gl, (width, height), drawn);
-                (screen.gl.bind_framebuffer)(gl::FRAMEBUFFER, 0);
             }
             pixels = vec![0u8; (width * height * 3) as usize];
             (screen.gl.pixel_store)(gl::PACK_ALIGNMENT, 1);
@@ -628,6 +640,8 @@ impl Video {
         Some((width as u32, height as u32, rows))
     }
 
+    /// Draws into the window's back buffer, and leaves the window's frame
+    /// buffer bound (`GlScreen::swap_window` binds the game's again).
     fn draw_gl(&mut self, picture: Picture, overlay: bool) {
         let Some(screen) = self.gl.as_mut() else { return };
         let gl = screen.gl;
@@ -667,9 +681,6 @@ impl Video {
                 (gl.blend_func)(gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
                 screen.cover.draw(gl, screen.overlay, true, false);
                 (gl.disable)(gl::BLEND);
-            }
-            if let Some(target) = screen.target.as_ref() {
-                (gl.bind_framebuffer)(gl::FRAMEBUFFER, target.framebuffer);
             }
         }
     }
@@ -814,9 +825,47 @@ struct GameTarget {
     /// 256x1: the game's `SetDeviceGammaRamp`, as red, green and blue.
     ramp: u32,
     array: u32,
+    /// The part of the frame to fit into the window in a 4:3 area (a menu's,
+    /// `opengl::menu_area`; from the bottom left). None shows it all.
+    menu: Option<(i32, i32, i32, i32)>,
+}
+
+/// The viewport the whole frame is drawn with: letterboxed, or, for a menu's
+/// frame, so that `menu` lands in the window's largest 4:3 area. What is
+/// around it in the frame then falls beside that area or outside the window.
+fn frame_viewport(window: (i32, i32), frame: (i32, i32), menu: Option<(i32, i32, i32, i32)>) -> (i32, i32, i32, i32) {
+    let Some((x, y, width, height)) = menu else { return gl::letterbox(window, frame) };
+    let (left, bottom, wide, high) = gl::letterbox(window, (WIDTH, HEIGHT));
+    let (across, up) = (wide as f64 / width as f64, high as f64 / height as f64);
+    let round = |value: f64| value.round() as i32;
+    (
+        round(left as f64 - x as f64 * across),
+        round(bottom as f64 - y as f64 * up),
+        round(frame.0 as f64 * across),
+        round(frame.1 as f64 * up),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn a_menu_fits_the_window_whatever_the_frames_shape() {
+    // The Steam Deck (1280x800) with a 16:9, a 21:9 and a 16:10 frame: the
+    // menu's area is always 1066x800 at (107, 0).
+    for (frame, menu) in [((1920, 1080), (240, 0, 1440, 1080)), ((3440, 1440), (760, 0, 1920, 1440)), ((1680, 1050), (140, 0, 1400, 1050))] {
+        let (x, y, width, height) = frame_viewport((1280, 800), frame, Some(menu));
+        let at = |from: i32, size: i32, part: i32, whole: i32| from + (part as i64 * size as i64 / whole as i64) as i32;
+        assert!((at(x, width, menu.0, frame.0) - 107).abs() <= 1, "{frame:?}");
+        assert!((at(x, width, menu.0 + menu.2, frame.0) - 1173).abs() <= 1, "{frame:?}");
+        assert_eq!((y, height), (0, 800), "{frame:?}");
+    }
+    // A 5:4 screen is narrower than the menu: bars above and below only.
+    assert_eq!(frame_viewport((1280, 1024), (1920, 1080), Some((240, 0, 1440, 1080))), (-213, 32, 1707, 960));
+    // Play keeps the frame's own shape.
+    assert_eq!(frame_viewport((1280, 800), (1920, 1080), None), (0, 40, 1280, 720));
 }
 
 /// Looks each colour up in the gamma ramp, at texel centres.
+#[cfg(not(target_os = "macos"))]
 const GAMMA_FRAGMENT: &str = "#version 330 core
 uniform sampler2D u_picture;
 uniform sampler2D u_ramp;
@@ -828,6 +877,25 @@ float look(float value, int channel) {
 void main() {
     vec3 c = texture(u_picture, v_at).rgb;
     o_color = vec4(look(c.r, 0), look(c.g, 1), look(c.b, 2), 1.0);
+}
+";
+
+/// The same in GLSL 1.20, for macOS's legacy context.
+#[cfg(target_os = "macos")]
+const GAMMA_FRAGMENT: &str = "#version 120
+uniform sampler2D u_picture;
+uniform sampler2D u_ramp;
+varying vec2 v_at;
+float ramp_at(float value) {
+    return value * (255.0 / 256.0) + 0.5 / 256.0;
+}
+void main() {
+    vec3 c = texture2D(u_picture, v_at).rgb;
+    gl_FragColor = vec4(
+        texture2D(u_ramp, vec2(ramp_at(c.r), 0.5)).r,
+        texture2D(u_ramp, vec2(ramp_at(c.g), 0.5)).g,
+        texture2D(u_ramp, vec2(ramp_at(c.b), 0.5)).b,
+        1.0);
 }
 ";
 
@@ -848,8 +916,9 @@ fn interleave(ramp: &[u16]) -> Vec<u16> {
 }
 
 impl GameTarget {
-    unsafe fn new(gl: &Gl, width: i32, height: i32) -> Option<GameTarget> {
-        let program = match gl.program(gl::COVER_VERTEX, GAMMA_FRAGMENT, &[]) {
+    /// `array` is the `Cover`'s vertex array, which the gamma pass draws with.
+    unsafe fn new(gl: &Gl, array: u32, width: i32, height: i32) -> Option<GameTarget> {
+        let program = match gl::cover_program(gl, GAMMA_FRAGMENT) {
             Ok(program) => program,
             Err(problem) => {
                 println!("no gamma program, so the game draws to the window: {problem}");
@@ -873,8 +942,6 @@ impl GameTarget {
         (gl.tex_image)(gl::TEXTURE_2D, 0, RGB16, 256, 1, 0, gl::RGB, UNSIGNED_SHORT, interleave(&identity_ramp()).as_ptr() as *const c_void);
         (gl.pixel_store)(gl::UNPACK_ALIGNMENT, 4);
         (gl.bind_texture)(gl::TEXTURE_2D, 0);
-        let mut array = 0;
-        (gl.gen_vertex_arrays)(1, &mut array);
         let target = GameTarget {
             framebuffer,
             color,
@@ -887,6 +954,7 @@ impl GameTarget {
             ramp_uniform: gl.uniform(program, c"u_ramp"),
             ramp,
             array,
+            menu: None,
         };
         if (gl.check_framebuffer)(gl::FRAMEBUFFER) != gl::FRAMEBUFFER_COMPLETE {
             println!("no {width}x{height} frame buffer, so the game draws to the window");
@@ -904,11 +972,12 @@ impl GameTarget {
         (gl.delete_textures)(1, &self.ramp);
     }
 
-    /// Draws the frame into the window's back buffer, letterboxed, and leaves
-    /// the game's OpenGL state as it was, with its frame buffer bound again.
-    /// Draws the game's frame to the window, letterboxed, and over it the
-    /// runtime's overlay (notes, the frame counter) when there is one: its
-    /// texture, the 640x480 surface's pixels, and the cover that draws it.
+    /// Draws the game's frame into the window's back buffer, placed by
+    /// `frame_viewport`, and over it the runtime's overlay (notes, the frame
+    /// counter) when there is one: its texture, the 640x480 surface's pixels,
+    /// and the cover that draws it. Leaves the game's OpenGL state as it was,
+    /// except that the window's frame buffer stays bound: the caller binds the
+    /// game's again after swapping or reading the window.
     unsafe fn present(&self, gl: &Gl, window: (i32, i32), overlay: Option<(&Cover, u32, *const c_void)>) {
         let mut saved = [0i32; 4];
         for (value, name) in saved.iter_mut().zip([gl::CURRENT_PROGRAM, gl::VERTEX_ARRAY_BINDING, gl::ACTIVE_TEXTURE, gl::ARRAY_BUFFER_BINDING]) {
@@ -931,7 +1000,7 @@ impl GameTarget {
         (gl.viewport)(0, 0, window.0, window.1);
         (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
         (gl.clear)(gl::COLOR_BUFFER_BIT);
-        let (x, y, width, height) = gl::letterbox(window, (self.width, self.height));
+        let (x, y, width, height) = frame_viewport(window, (self.width, self.height), self.menu);
         (gl.viewport)(x, y, width, height);
         (gl.use_program)(self.program);
         (gl.uniform_1i)(self.turn, 0);
@@ -961,7 +1030,6 @@ impl GameTarget {
         (gl.bind_texture)(gl::TEXTURE_2D, bound[1] as u32);
         (gl.active_texture)(saved[2] as u32);
         (gl.pop_attrib)();
-        (gl.bind_framebuffer)(gl::FRAMEBUFFER, self.framebuffer);
     }
 
     unsafe fn set_ramp(&self, gl: &Gl, ramp: &[u16]) {
@@ -1026,8 +1094,11 @@ impl Video {
         Some((width as u32, height as u32, rows))
     }
 
-    /// Shows the frame the game drew.
-    pub fn swap_game_frame(&mut self) {
+    /// Shows the frame the game drew; `menu` as `GameTarget::menu`.
+    pub fn swap_game_frame(&mut self, menu: Option<(i32, i32, i32, i32)>) {
+        if let Some(target) = self.gl.as_mut().and_then(|screen| screen.target.as_mut()) {
+            target.menu = menu;
+        }
         let started = Instant::now();
         let overlay = self.stats || self.note_showing();
         if overlay {
@@ -1050,7 +1121,7 @@ impl Video {
                     target.present(screen.gl, (width, height), drawn);
                 }
             }
-            unsafe { (screen.swap)(self.window) };
+            unsafe { screen.swap_window(self.window) };
         }
         let now = Instant::now();
         self.present_time = (now - started).as_secs_f32() * 1000.0;
@@ -1072,7 +1143,7 @@ impl Video {
                     if let Some(old) = screen.target.take() {
                         old.delete(screen.gl);
                     }
-                    screen.target = GameTarget::new(screen.gl, width, height);
+                    screen.target = GameTarget::new(screen.gl, screen.cover.array, width, height);
                 }
             }
         }

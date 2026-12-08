@@ -7,12 +7,12 @@ pub use com_error::*;
 #[path = "../mods/cvar.rs"]
 pub mod cvar;
 pub use cvar::*;
+#[path = "../mods/field_of_view.rs"]
+pub mod field_of_view;
+pub use field_of_view::*;
 #[path = "../mods/first_view_hud.rs"]
 pub mod first_view_hud;
 pub use first_view_hud::*;
-#[path = "../mods/hor_plus.rs"]
-pub mod hor_plus;
-pub use hor_plus::*;
 #[path = "../mods/hud_size.rs"]
 pub mod hud_size;
 pub use hud_size::*;
@@ -25,9 +25,6 @@ pub use menu_pointer::*;
 #[path = "../mods/pulldown_click.rs"]
 pub mod pulldown_click;
 pub use pulldown_click::*;
-#[path = "../mods/resolution.rs"]
-pub mod resolution;
-pub use resolution::*;
 #[path = "../mods/resolution_label.rs"]
 pub mod resolution_label;
 pub use resolution_label::*;

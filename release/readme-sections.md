@@ -1,7 +1,8 @@
 ## Enhancements
 
 - **Widescreen**: Hor+, so a wide screen shows more at the sides, with a choice of field of view.
-- **Any resolution**: the screen's own, or a fixed one up to 3840 x 2160.
+- **Any resolution**: the first start uses the screen's own size. Pick another in the game's Video menu (16:9, 16:10 such as the Steam Deck's 1280 x 800, 21:9 such as 3440 x 1440, or 4:3, up to 5120 x 2160); the game keeps it.
+- **Full-height menus**: the 4:3 menus fill the screen's height, with black bars only at the sides, whatever resolution is picked. On a screen narrower than 4:3, such as 5:4, they fill its width instead.
 - **Scaled HUD**: it grows with the resolution, in the size you pick with F8. While the console is open, the HUD and menus show at their original pixel size.
 - **Controller support**: a full twin-stick layout without set-up, where a light push of the stick walks and a full push runs ([controls](#controller)).
 - **Native on Windows and Linux** (AppImage): no Wine or compatibility settings.
@@ -20,9 +21,7 @@ The launcher opens before the game. Your choices are saved in `fakk2-rust.settin
 - **Add patch 1.02**: shown only for a CD whose program isn't 1.02 yet. Pick the UK patch (`hmf2uk102.zip`) or the US patch (`fakk2p2.zip`): the zip, the program in it (`HMF2_UK_102.exe`, `fakk2_102.exe`), or its unpacked `Disk1` folder.
 - **Display**: *Window* or *Fullscreen*.
 - **Language**: *As installed* keeps the language your copy has. With a CD chosen as the game files, its language packs are offered too: *English*, *Deutsch*, *Francais*, *Espanol* or *Italiano* from a CD with several, *English* or *Russian* from a CD of one language (*CD's own* for one the port doesn't know). While the row is chosen, the lines at the bottom name the disc the languages come from.
-- **Field of view**: how wide the view is on a wide screen. *100 degrees* (the default), *90*, *95* or *105 degrees* cap the horizontal angle; *Full height* widens a wide screen by its whole aspect. A 4:3 screen always sees what the original showed.
 - **Left stick**: *Light push walks* (the default) makes a light push of the controller's left stick walk and a full push run, in any direction, while the game's *Always run* is on; it moves diagonally when the stick is more than about 22 degrees off straight ahead, back or sideways. While crouching, Julie rolls sideways only when the stick is within about 30 degrees of straight left or right, and crawls forward or back otherwise. *Original* moves at one speed however far the stick is pushed and takes each of its two axes by itself, as in the original, so a small push to the side already moves diagonally. See *Controller* below.
-- **Resolution**: *Screen* draws at the screen's size, or pick a fixed size (1280 x 720 up to 3840 x 2160, or the 4:3 sizes). The game's own Video menu also lists the wide sizes.
 - **Skip launcher next time**: *On* starts the game straight away from then on. `--launcher` on the command line, or Shift held while the port starts, brings the launcher back.
 - **Hotkeys...**: change the port's own keys (frame counter, fullscreen, HUD size, VSync) or controller buttons for them: choose a row, press the new key; Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back the keys below.
 - **Advanced settings...** opens a second page, described below.
@@ -32,6 +31,7 @@ The launcher opens before the game. Your choices are saved in `fakk2-rust.settin
 
 *Back* or Escape returns to the first page.
 
+- **Field of view**: how wide the view is on a wide screen. *Automatic* (the default) caps the horizontal angle at 100 degrees up to 16:9 and allows more on wider screens, such as about 108 degrees at 21:9. *90*, *95*, *100* or *105 degrees* cap it at that angle on every screen; *Full height* widens a wide screen by its whole aspect. A 4:3 screen always sees what the original showed.
 - **Files kept** (Linux only): where the port keeps its own files (settings, logs, the controller's binds, and an unpacked, installed or copied game), beside the program or in the usual Linux folders. A change counts at once and saves the settings; files already there aren't moved, and the running program's log stays where it was opened.
 - **Speaker test...**: checks your surround system; see *Speaker test* below.
 

@@ -112,6 +112,9 @@ mod library {
     const RTLD_NOW: c_int = 2;
     /// Beside the program first, then wherever the system finds it, which in an
     /// AppImage is its own copy.
+    #[cfg(target_os = "macos")]
+    pub const NAMES: [&str; 2] = ["@executable_path/libopenal.1.dylib", "libopenal.1.dylib"];
+    #[cfg(not(target_os = "macos"))]
     pub const NAMES: [&str; 2] = ["./libopenal.so.1", "libopenal.so.1"];
 
     extern "C" {

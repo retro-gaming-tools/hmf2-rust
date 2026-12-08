@@ -12,7 +12,10 @@ const STACK_TOP: u32 = 0x7000_0000;
 const STACK_SIZE: u32 = 0x0040_0000;
 const THREAD_BLOCK: u32 = 0x7ffd_0000;
 /// Rust frames stand in for the guest's calls, so the host stack has to be deep.
-const HOST_STACK: usize = 512 * 1024 * 1024;
+/// On macOS the game runs on the main thread, which gets this from the linker
+/// (`build.rs`).
+#[cfg(not(target_os = "macos"))]
+const HOST_STACK: usize = include!("host_stack.rs");
 
 /// DLLs Windows would start before the program, dependencies first. The others
 /// wait for LoadLibrary.
@@ -653,26 +656,52 @@ fn with_desktop_size(command: &str, desktop: impl FnOnce() -> Option<(i32, i32)>
     command.replace("{desktop-width}", &width.to_string()).replace("{desktop-height}", &height.to_string())
 }
 
-/// The size chosen on a mod's *Resolution* row (`mods/resolution.rs`), when a
-/// value names one ("1920 x 1080"); None for "Screen" or without the row.
-fn chosen_size(game: &Game, chosen: &[usize]) -> Option<(i32, i32)> {
-    let index = game.mods.iter().position(|row| row.file == "resolution")?;
-    let value = game.mods[index].values.get(*chosen.get(index)?)?;
-    parse_size(value)
+/// Whether the engine's saved settings (`fakk/config.cfg`) hold a video mode: an
+/// `r_mode` line, and for `r_mode -1` (a custom size) the size too. The game's
+/// Video menu saves its choice there.
+fn saved_resolution(config: &str) -> bool {
+    let value = |name: &str| {
+        config.lines().find_map(|line| {
+            let (key, value) = line.trim().strip_prefix("seta ")?.split_once(' ')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim().trim_matches('"').to_string())
+        })
+    };
+    match value("r_mode").and_then(|mode| mode.parse::<i32>().ok()) {
+        Some(-1) => value("r_customwidth").is_some() && value("r_customheight").is_some(),
+        Some(_) => true,
+        None => false,
+    }
 }
 
-/// "1920 x 1080" (spaces optional) as a width and height.
-fn parse_size(value: &str) -> Option<(i32, i32)> {
-    let (width, height) = value.split_once('x')?;
-    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+/// The command line's `{resolution}`: the screen's size as `r_mode -1` with a custom
+/// width and height on the first start, nothing once the game has a saved one, so the
+/// Video menu's choice is kept (user, 2026-12-06). Then the desktop size is filled in.
+fn with_resolution(command: &str, saved: bool, desktop: impl FnOnce() -> Option<(i32, i32)>) -> String {
+    let size = if saved { "" } else { "+set r_mode -1 +set r_customwidth {desktop-width} +set r_customheight {desktop-height}" };
+    let command = command.replace("{resolution}", size);
+    with_desktop_size(&command.split_whitespace().collect::<Vec<_>>().join(" "), desktop)
 }
 
 #[cfg(test)]
 #[test]
-fn a_chosen_size_is_read_from_its_name() {
-    assert_eq!(parse_size("1920 x 1080"), Some((1920, 1080)));
-    assert_eq!(parse_size("2560x1440"), Some((2560, 1440)));
-    assert_eq!(parse_size("Screen"), None);
+fn a_saved_video_mode_is_found_in_the_config() {
+    assert!(!saved_resolution(""));
+    assert!(!saved_resolution("seta s_volume \"1.000000\"\nseta r_gamma \"1.6\""));
+    assert!(saved_resolution("seta r_mode \"3\""));
+    assert!(saved_resolution("seta r_customheight \"800\"\nseta r_customwidth \"1280\"\nseta r_mode \"-1\""));
+    assert!(!saved_resolution("seta r_mode \"-1\""));
+    assert!(!saved_resolution("seta r_mode \"-1\"\nseta r_customwidth \"1280\""));
+}
+
+#[cfg(test)]
+#[test]
+fn the_screen_size_is_used_only_without_a_saved_one() {
+    let command = "fakk2.exe {resolution} +set com_maxfps 0";
+    assert_eq!(
+        with_resolution(command, false, || Some((1280, 800))),
+        "fakk2.exe +set r_mode -1 +set r_customwidth 1280 +set r_customheight 800 +set com_maxfps 0"
+    );
+    assert_eq!(with_resolution(command, true, || panic!("no display wanted")), "fakk2.exe +set com_maxfps 0");
 }
 
 #[cfg(test)]
@@ -694,7 +723,7 @@ fn game_commands_are_split_from_the_ports_options() {
     assert_eq!(split_game_commands(words("--window")), (words("--window"), Vec::new()));
 }
 
-/// Runs the game on a thread with a host stack deep enough for its calls.
+/// Runs the game with a host stack deep enough for its calls.
 pub fn run(game: &'static Game) {
     let (arguments, game_commands) = split_game_commands(std::env::args().skip(1).collect());
     host::launcher::choose_folders(game, &arguments);
@@ -748,13 +777,7 @@ pub fn run(game: &'static Game) {
         crate::runlog::line(&format!("language pack not used: {problem}"));
         println!("language pack not used: {problem}");
     }
-    let chosen = chosen_size(game, &settings.mods);
-    let mut command = with_desktop_size(&command_with_choices(game, &settings), || chosen.or_else(host::video::desktop_size));
-    for word in &game_commands {
-        command.push(' ');
-        command.push_str(word);
-    }
-    let command: &'static str = Box::leak(command.into_boxed_str());
+    let command = command_with_choices(game, &settings);
     let Settings { mut folder, switches, mods, patch, language_pack, .. } = settings;
     // A mounted CD or DVD stands for its drive, unless the game runs from it as it is.
     if check_files(game, &folder).is_err() {
@@ -799,14 +822,29 @@ pub fn run(game: &'static Game) {
             }
         }
     }
+    // The game folder is final here, so its saved settings can say whether the player has a resolution.
+    let saved = std::fs::read(std::path::Path::new(&folder).join("fakk").join("config.cfg"))
+        .map_or(false, |bytes| saved_resolution(&String::from_utf8_lossy(&bytes)));
+    let mut command = with_resolution(&command, saved, host::video::desktop_size);
+    for word in &game_commands {
+        command.push(' ');
+        command.push_str(word);
+    }
+    let command: &'static str = Box::leak(command.into_boxed_str());
     crate::runlog::line(&format!("game folder: {folder}\ncommand: {command}"));
     if let Err(text) = check_files(game, &folder) {
         crate::runlog::line(&text);
         host::video::show_error(game.title, &text);
         std::process::exit(1);
     }
-    let thread = std::thread::Builder::new().stack_size(HOST_STACK).spawn(move || start(game, folder, switches, mods, command));
-    if thread.expect("couldn't start the game's thread").join().is_err() {
-        std::process::exit(1);
+    // SDL's Cocoa window has to be on the main thread.
+    #[cfg(target_os = "macos")]
+    start(game, folder, switches, mods, command);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let thread = std::thread::Builder::new().stack_size(HOST_STACK).spawn(move || start(game, folder, switches, mods, command));
+        if thread.expect("couldn't start the game's thread").join().is_err() {
+            std::process::exit(1);
+        }
     }
 }

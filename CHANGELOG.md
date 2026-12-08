@@ -2,6 +2,15 @@
 
 Newest first. Each version has a tag `v<version>`, and `./changes.sh <old> <new>` shows the full diff between two of them.
 
+## 0.6.1-beta (2026-12-08)
+
+- Crackling in the sound is fixed: a little less sound was made than the sound card played, and the gaps that left could be heard.
+- A size picked in the game's *Video / Audio* menu is now kept for the next start. The first start uses the screen's own size, and the launcher's *Resolution* row is gone. After an update, the size you last played at stays until you pick another.
+- More sizes in that menu: 16:10, such as the Steam Deck's 1280 x 800, and 21:9, such as 3440 x 1440, up to 5120 x 2160.
+- The menus fill the screen's height at every resolution, with black bars only at the sides. On a screen narrower than 4:3, such as 5:4, they fill its width instead.
+- *Field of view* has a new default, *Automatic*: 100 degrees up to 16:9 and more on wider screens, such as about 108 degrees at 21:9. The row is now in the launcher's *Advanced settings*. A choice made in an earlier version becomes *Automatic* once, so choose it again if you want it back.
+- macOS: the port can now be built from source (*Building on macOS* in the README). The releases are still for Windows and Linux only. Thank you to [byronhulcher](https://github.com/byronhulcher) for contributing it ([pull request 5](https://github.com/retro-gaming-tools/hmf2-rust/pull/5)).
+
 ## 0.6-beta (2026-12-05)
 
 - All of the original's sound modes, set in the game's *Video / Audio* menu (the README explains each): the sound drivers *Software*, *EAX*, *EAX2* and *A3D*, the echo of the levels' rooms and caves (*Reverb On*), sounds placed all round you on headphones, four speakers (*Surround* and *Quad Speakers*), and lower sound quality (11 or 22 kHz, 8-bit). There is no 5.1, since the game has none.

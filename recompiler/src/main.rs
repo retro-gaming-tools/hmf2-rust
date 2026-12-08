@@ -52,13 +52,21 @@ struct Module {
     functions: Vec<u32>,
 }
 
-/// Embeds the icon in the Windows executable.
+/// Embeds the icon in the Windows executable, and gives macOS's main thread,
+/// where the game runs there, the stack the game's own thread has elsewhere.
 const BUILD_SCRIPT: &str = r#"use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=icon.rc");
     println!("cargo:rerun-if-changed=icon.ico");
-    if std::env::var("CARGO_CFG_TARGET_OS").unwrap() != "windows" {
+    println!("cargo:rerun-if-changed=runtime/src/host_stack.rs");
+    let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    if target == "macos" {
+        // SDL's Cocoa window has to be on the main thread, so the game runs there.
+        let stack: usize = include!("runtime/src/host_stack.rs");
+        println!("cargo:rustc-link-arg=-Wl,-stack_size,{stack:#x}");
+    }
+    if target != "windows" {
         return;
     }
     let object = format!("{}/icon.o", std::env::var("OUT_DIR").unwrap());
@@ -216,7 +224,7 @@ fn readme(game: &str, info: &Info) -> String {
     let repo = repo.trim();
     format!(r#"# {title}, recompiled
 
-A native Windows and Linux version of {title}, made by translating the game's original Windows program statically into Rust, on a new runtime built on SDL3. The version is in `VERSION`, and releases are at https://github.com/{repo}/releases.
+A native Windows and Linux version of {title}, made by translating the game's original Windows program statically into Rust, on a new runtime built on SDL3. The version is in `VERSION`, and releases are at https://github.com/{repo}/releases. On macOS there are no releases, but you can [build it yourself](#building-on-macos).
 
 The coding was done by AI (Claude, by Anthropic). The testing was done by a human.
 
@@ -241,6 +249,34 @@ You need Docker, and nothing else.
     ./build.sh
 
 This builds an image with pinned tools (Rust, MinGW, SDL3, appimagetool), then the Windows zip and the Linux AppImage, into `dist/`.
+
+### Building on macOS
+
+The releases are for Windows and Linux only. Thank you to [byronhulcher](https://github.com/byronhulcher), who contributed the macOS build and tried it on Apple Silicon.
+
+You don't need Docker here. You need:
+
+- the Xcode Command Line Tools: `xcode-select --install`
+- Rust, from [rustup.rs](https://rustup.rs/) (1.88 was used)
+- SDL3, and OpenAL Soft for the 3D sound and the reverb, such as from [Homebrew](https://brew.sh/)
+- your copy of the game, as above
+
+Then, in a terminal:
+
+```sh
+brew install sdl3 openal-soft
+git clone https://github.com/{repo}.git {game}-source
+cd {game}-source
+cargo build --release --locked
+ln -sf "$(brew --prefix sdl3)/lib/libSDL3.0.dylib" target/release/
+ln -sf "$(brew --prefix openal-soft)/lib/libopenal.1.dylib" target/release/
+./target/release/{game}-rust
+```
+
+- The program looks for the two libraries beside itself, which is what the `ln` lines are for. Rust and the libraries must be for the same architecture (Apple Silicon or Intel).
+- Choose your game files in the launcher as usual.
+- To start it again, run the last line. To update, run `git pull` and the `cargo build` line.
+- The settings, `{game}-rust.log` and a game the port installs or unpacks are in `target/release/`, beside the program, so `cargo clean` deletes them.
 
 ## Checking the code against your game
 
@@ -362,6 +398,7 @@ fn music() -> String {
 /// `//! launcher-choice: LABEL = A | *B | C` gives a row with several values
 /// instead, `*` marking the default; `host::mod_choice(cpu, "FILE")` is the
 /// chosen value's index, and `mod_enabled` is false only for the first.
+/// `//! launcher-choice-advanced:` is the same row on the advanced page.
 /// `//! launcher-check: FUNCTION` names a `pub fn FUNCTION(&loader::Choices)
 /// -> Option<[String; 2]>` in the file that the launcher calls when the
 /// folder or a setting changes; what it returns is shown as a warning.
@@ -388,6 +425,11 @@ fn find_mods(folder: &Path) -> Result<(Vec<Mod>, BTreeSet<u32>), String> {
                 launcher = Some(on_off(label, true, true));
             } else if let Some(row) = line.trim().strip_prefix("//! launcher-choice:") {
                 launcher = Some(choice_row(row).map_err(|problem| format!("mods/{name}: {problem}"))?);
+            } else if let Some(row) = line.trim().strip_prefix("//! launcher-choice-advanced:") {
+                // The same, on the advanced page.
+                let mut row = choice_row(row).map_err(|problem| format!("mods/{name}: {problem}"))?;
+                row.advanced = true;
+                launcher = Some(row);
             } else if let Some(row) = line.trim().strip_prefix("//! setting-choice:") {
                 // The same without a launcher row: changed in the game.
                 let mut row = choice_row(row).map_err(|problem| format!("mods/{name}: {problem}"))?;
