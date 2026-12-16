@@ -33,6 +33,11 @@ fn open_in(folder: PathBuf) -> Option<(PathBuf, std::fs::File)> {
 pub fn start(title: &str, version: &str, fallback: impl FnOnce() -> Option<PathBuf>) {
     let opened = crate::host::launcher::files_folder().and_then(open_in).or_else(|| fallback().and_then(open_in));
     if let Some((path, file)) = opened {
+        // A crash report goes to this log too: its handler can't open files. The copy
+        // shares the file's position, so its lines land after what was written.
+        if let Ok(crash) = file.try_clone() {
+            crate::sys::crash_log(crash);
+        }
         let _ = PATH.set(path);
         *LOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(file);
     }

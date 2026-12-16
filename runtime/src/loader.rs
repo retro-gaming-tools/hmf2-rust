@@ -425,6 +425,14 @@ fn start(game: &'static Game, folder: String, switches: Vec<bool>, mods: Vec<usi
         hits: HashMap::new(),
         error_function: None,
     };
+    crate::sys::protect_null_page(cpu.memory);
+    // Where guest memory and the runtime's state lie, for a crash report's addresses.
+    println!(
+        "memory: guest {:p} to {:p}, the game thread's host heap at {:p}",
+        cpu.memory,
+        cpu.memory.wrapping_add(1 << 32),
+        &*cpu.host as *const host::State
+    );
     let errors = cpu.host.script.steps.front().and_then(|step| step.strip_prefix("errors:").map(str::to_string));
     if let Some(address) = errors {
         cpu.host.script.steps.pop_front();
@@ -505,6 +513,8 @@ pub struct Settings {
     pub fullscreen: bool,
     /// Whether each picture waits for the display's refresh, so none is torn.
     pub vsync: bool,
+    /// Anti-aliasing of the game's OpenGL frame (`recomp_msaa`): samples per pixel, 1 (off), 2, 4 or 8.
+    pub msaa: i32,
     /// Whether Glide is drawn by the processor instead of the graphics card.
     pub processor: bool,
     /// Anisotropic filtering on the graphics card: 1 (off), 2, 4, 8 or 16.
@@ -602,7 +612,7 @@ pub fn anisotropy_step(wanted: u32) -> u32 {
 /// Reads `[folder] [--scale=N] [--fullscreen] [--vsync=on|off] [--drawing=processor|card] [--renderer=NAME] [--language=NAME]
 /// [--mod-off=NAME] [--mod-on=NAME] [--mod=NAME:VALUE] [--play] [game switches]`. `--mod-off` picks a row's
 /// first value and `--mod-on` its second; `--mod=` takes a value's name or number.
-fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
+pub(crate) fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
     let has = |wanted: &str| arguments.iter().any(|argument| argument.eq_ignore_ascii_case(wanted));
     let scale = arguments.iter().find_map(|argument| argument.strip_prefix("--scale=")?.parse().ok());
     let scale = scale.or_else(|| std::env::var("RECOMP_SCALE").ok()?.parse().ok());
@@ -610,7 +620,10 @@ fn settings_from_arguments(game: &Game, arguments: &[String]) -> Settings {
         folder: arguments.iter().find(|argument| !argument.starts_with("--")).cloned().unwrap_or_else(|| default_folder(game)),
         scale: scale.unwrap_or(DEFAULT_SCALE).clamp(1, 6),
         fullscreen: has("--fullscreen"),
-        vsync: !has("--vsync=off"),
+        // Off unless asked or saved (user, 2026-12-11, with the launcher's VSync row). Every
+        // earlier save wrote `vsync=1`, so those players keep On.
+        vsync: has("--vsync=on"),
+        msaa: recomp_msaa::from_arguments(arguments).unwrap_or(1),
         processor: has("--drawing=processor"),
         anisotropy: arguments.iter().find_map(|argument| argument.strip_prefix("--anisotropy=")?.parse().ok()).map_or(DEFAULT_ANISOTROPY, anisotropy_step),
         xdg: host::launcher::xdg_on(),
@@ -767,6 +780,10 @@ pub fn run(game: &'static Game) {
     if std::env::var_os("RECOMP_ANISOTROPY").is_none() {
         std::env::set_var("RECOMP_ANISOTROPY", settings.anisotropy.to_string());
     }
+    // The same way: a scripted run's own RECOMP_MSAA wins.
+    if std::env::var_os("RECOMP_MSAA").is_none() {
+        std::env::set_var("RECOMP_MSAA", settings.msaa.to_string());
+    }
     // The player's own RECOMP_GLIDE wins, as it does for tests.
     if settings.processor && std::env::var_os("RECOMP_GLIDE").is_none() {
         std::env::set_var("RECOMP_GLIDE", "cpu");
@@ -842,7 +859,8 @@ pub fn run(game: &'static Game) {
     start(game, folder, switches, mods, command);
     #[cfg(not(target_os = "macos"))]
     {
-        let thread = std::thread::Builder::new().stack_size(HOST_STACK).spawn(move || start(game, folder, switches, mods, command));
+        // Named, so that a crash report tells the game's thread from a library's.
+        let thread = std::thread::Builder::new().name("game".to_string()).stack_size(HOST_STACK).spawn(move || start(game, folder, switches, mods, command));
         if thread.expect("couldn't start the game's thread").join().is_err() {
             std::process::exit(1);
         }

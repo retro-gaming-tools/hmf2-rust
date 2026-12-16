@@ -5,9 +5,17 @@
 //! key), `type:TEXT` (characters, as typed), `fps` (the
 //! frame rate since the last `fps`), `stick:X,Y` (the left stick, from -1 to 1),
 //! `pad:south`, `pad:east` or `pad:start` (a controller button), `trigger:rt` or
-//! `trigger:lt` (a trigger pressed and released), `peek:ADDRESS` (prints the
-//! 32-bit value there, in hex), `poke:ADDRESS,VALUE` (writes one, both in hex), `answer:yes` or `answer:no` (how questions a
+//! `trigger:lt` (a trigger pressed and released), `peek:ADDRESS[>OFFSET…]` (prints the
+//! 32-bit value there, in hex, read through pointers on the way), `poke:ADDRESS,VALUE`
+//! (writes one, both in hex), `answer:yes` or `answer:no` (how questions a
 //! mod asks are answered, since there's no window to click) and `quit`.
+//! `until-changed:SHOT,PERCENT,SECONDS` and `until-memory:ADDRESS[>OFFSET…]=VALUE,SECONDS`
+//! (hex but SECONDS) wait for the game instead of the clock: until the frame differs
+//! that much from `shot:SHOT`, or a value in the game's memory equals VALUE; the run
+//! fails after SECONDS. `until:NAME,SECONDS` waits for a state a mod names with
+//! `set_condition`. `click-until:X,Y,ADDRESS[>OFFSET…]=VALUE,SECONDS` clicks again every
+//! 3 s until the value is there, for a menu that shows before it takes input. (From
+//! Drakan's runtime, 2026-12-12.)
 //! `record` starts keeping the finished sound mix, and `wav:NAME` saves it
 //! to `RECOMP_OUT`.
 //! With a display, as under `RECOMP_DISPLAY=1`, `stats` shows or hides the
@@ -37,7 +45,30 @@ pub struct Script {
     pub answer: bool,
     /// Whether the run has a script at all.
     pub scripted: bool,
+    /// When the `until-…` step at the front began waiting.
+    pub waiting: Option<Instant>,
+    /// When `click-until:` last clicked.
+    pub clicked: Option<Instant>,
+    /// The game states a port's mods name for `until:NAME`, with `set_condition`.
+    pub conditions: Vec<(&'static str, Condition)>,
 }
+
+/// A game state a mod can tell, such as "a level runs".
+pub type Condition = fn(&Cpu) -> bool;
+
+/// Names a game state for the script's `until:NAME,SECONDS`. A second call
+/// with the same name replaces the first.
+pub fn set_condition(cpu: &mut Cpu, name: &'static str, condition: Condition) {
+    let conditions = &mut cpu.host.script.conditions;
+    conditions.retain(|(known, _)| *known != name);
+    conditions.push((name, condition));
+}
+
+/// How often an `until-…` step looks again.
+const UNTIL_POLL: Duration = Duration::from_millis(100);
+
+/// How long `click-until:` waits for its click to count before clicking again.
+const CLICK_AGAIN: Duration = Duration::from_secs(3);
 
 impl Script {
     pub fn from_environment() -> Script {
@@ -49,6 +80,9 @@ impl Script {
             fps_mark: (0, Instant::now()),
             answer: true,
             scripted: !text.trim().is_empty(),
+            waiting: None,
+            clicked: None,
+            conditions: Vec::new(),
         }
     }
 }
@@ -56,6 +90,32 @@ impl Script {
 fn pair(value: &str) -> (u32, u32) {
     let (x, y) = value.split_once(',').unwrap_or((value, "0"));
     (x.parse().unwrap_or(0), y.parse().unwrap_or(0))
+}
+
+/// `ADDRESS>OFFSET>OFFSET…` in hex: the value at ADDRESS, then for each offset the
+/// value at what was read plus the offset. None when a pointer on the way is 0
+/// (not set up yet) or the text isn't hex.
+fn read_chain(cpu: &Cpu, chain: &str) -> Option<u32> {
+    let mut parts = chain.split('>').map(|part| u32::from_str_radix(part, 16).ok());
+    let mut value = cpu.r32(parts.next()??);
+    for offset in parts {
+        if value == 0 {
+            return None;
+        }
+        value = cpu.r32(value.wrapping_add(offset?));
+    }
+    Some(value)
+}
+
+/// Moves the pointer to a place, and clicks there if asked.
+fn move_and_click(cpu: &mut Cpu, x: u32, y: u32, click: bool) {
+    cpu.host.pointer = (x, y);
+    let position = x | (y << 16);
+    cpu.host.post((WM_MOUSEMOVE, 0, position));
+    if click {
+        cpu.host.post((WM_LBUTTONDOWN, MK_LBUTTON, position));
+        cpu.host.post((WM_LBUTTONUP, 0, position));
+    }
 }
 
 /// How many different colours an RGB picture has, counting up to 256.
@@ -99,6 +159,18 @@ mod tests {
         assert_eq!(super::changed_share((2, 2, &a), (2, 2, &a)), 0.0);
         assert_eq!(super::changed_share((2, 2, &a), (2, 2, &b)), 0.25);
         assert_eq!(super::changed_share((2, 2, &a), (4, 1, &b)), 1.0);
+    }
+
+    #[test]
+    fn read_chain_follows_pointers_and_stops_at_null() {
+        let mut cpu = crate::cpu::test_cpu();
+        cpu.w32(0x1000, 0x2000);
+        cpu.w32(0x2010, 0x3000);
+        cpu.w32(0x3004, 0x2a);
+        assert_eq!(super::read_chain(&cpu, "1000"), Some(0x2000));
+        assert_eq!(super::read_chain(&cpu, "1000>10>4"), Some(0x2a));
+        assert_eq!(super::read_chain(&cpu, "1100>10"), None);
+        assert_eq!(super::read_chain(&cpu, "zz"), None);
     }
 
     #[test]
@@ -195,12 +267,87 @@ pub fn advance(cpu: &mut Cpu) {
             "stats" => crate::host::video::toggle_stats(cpu),
             "move" | "click" => {
                 let (x, y) = pair(value);
-                cpu.host.pointer = (x, y);
-                let position = x | (y << 16);
-                cpu.host.post((WM_MOUSEMOVE, 0, position));
-                if name == "click" {
-                    cpu.host.post((WM_LBUTTONDOWN, MK_LBUTTON, position));
-                    cpu.host.post((WM_LBUTTONUP, 0, position));
+                move_and_click(cpu, x, y, name == "click");
+            }
+            // `click-until:X,Y,ADDRESS[>OFFSET…]=VALUE,SECONDS` (hex but X, Y and
+            // SECONDS): clicks, and clicks again every 3 s until the value is
+            // there, such as the next menu's number; the run fails after SECONDS.
+            // A menu can show before it takes input (Drakan's main menu ignored
+            // a click 2 s after it appeared when the game started slowly).
+            "click-until" => {
+                let mut parts = value.splitn(3, ',');
+                let (x, y) = (parts.next().unwrap_or("0").parse().unwrap_or(0u32), parts.next().unwrap_or("0").parse().unwrap_or(0u32));
+                let rest = parts.next().unwrap_or("");
+                let (condition, seconds) = rest.rsplit_once(',').unwrap_or((rest, "60"));
+                let limit = Duration::from_secs_f64(seconds.parse().unwrap_or(60.0));
+                let (chain, wanted) = condition.split_once('=').unwrap_or((condition, "0"));
+                let wanted = u32::from_str_radix(wanted, 16).unwrap_or(0);
+                let since = *cpu.host.script.waiting.get_or_insert_with(Instant::now);
+                if read_chain(cpu, chain) == Some(wanted) {
+                    cpu.host.script.waiting = None;
+                    cpu.host.script.clicked = None;
+                    println!("click-until:{condition} after {:.1} s: ok", since.elapsed().as_secs_f64());
+                    continue;
+                }
+                if since.elapsed() > limit {
+                    println!("expect failed: click-until:{condition} not reached in {seconds} s");
+                    std::process::exit(3);
+                }
+                if cpu.host.script.clicked.is_none_or(|at| at.elapsed() >= CLICK_AGAIN) {
+                    if cpu.host.script.clicked.is_some() {
+                        println!("click-until: {x},{y} again, {chain} is still {:?}", read_chain(cpu, chain));
+                    }
+                    cpu.host.script.clicked = Some(Instant::now());
+                    move_and_click(cpu, x, y, true);
+                }
+                let again = step.clone();
+                cpu.host.script.steps.push_front(again);
+                cpu.host.script.next_step = Instant::now() + UNTIL_POLL;
+                return;
+            }
+            // `until-changed:SHOT,PERCENT,SECONDS`: waits until the frame differs that
+            // much from an earlier shot, then goes on; the run fails after SECONDS.
+            // Fixed waits made zones flaky when three ran at once and the game was
+            // slower (Drakan, 2026-12-12).
+            // `until-memory:ADDRESS[>OFFSET…]=VALUE,SECONDS`, hex but SECONDS: waits until the
+            // 32-bit value equals VALUE. Each `>OFFSET` reads a pointer first and adds the
+            // offset, so a zone can wait on an engine's state.
+            // `until:NAME,SECONDS`: waits for a game state a mod named with `set_condition`.
+            "until" | "until-changed" | "until-memory" => {
+                let (condition, seconds) = value.rsplit_once(',').unwrap_or((value, "60"));
+                let limit = Duration::from_secs_f64(seconds.parse().unwrap_or(60.0));
+                let met = if name == "until" {
+                    let found = cpu.host.script.conditions.iter().find(|(known, _)| *known == condition).map(|(_, test)| *test);
+                    let Some(test) = found else {
+                        println!("expect failed: no mod tells the state until:{condition}");
+                        std::process::exit(3);
+                    };
+                    test(cpu)
+                } else if name == "until-memory" {
+                    let (chain, wanted) = condition.split_once('=').unwrap_or((condition, "0"));
+                    let wanted = u32::from_str_radix(wanted, 16).unwrap_or(0);
+                    read_chain(cpu, chain) == Some(wanted)
+                } else {
+                    let (shot, percent) = condition.split_once(',').unwrap_or((condition, "20"));
+                    let percent: f64 = percent.parse().unwrap_or(20.0);
+                    let earlier = SHOTS.with(|shots| shots.borrow().get(shot).cloned());
+                    match (earlier, ddraw::current_frame(cpu)) {
+                        (Some((w, h, old)), Some((width, height, now))) => changed_share((w, h, &old), (width, height, &now)) * 100.0 >= percent,
+                        _ => false,
+                    }
+                };
+                let since = *cpu.host.script.waiting.get_or_insert_with(Instant::now);
+                if met {
+                    cpu.host.script.waiting = None;
+                    println!("{name}:{condition} after {:.1} s: ok", since.elapsed().as_secs_f64());
+                } else if since.elapsed() > limit {
+                    println!("expect failed: {name}:{condition} not reached in {seconds} s");
+                    std::process::exit(3);
+                } else {
+                    let again = step.clone();
+                    cpu.host.script.steps.push_front(again);
+                    cpu.host.script.next_step = Instant::now() + UNTIL_POLL;
+                    return;
                 }
             }
             // `mousedown:N` / `mouseup:N` (1 left, 2 middle, 3 right),
@@ -237,10 +384,11 @@ pub fn advance(cpu: &mut Cpu) {
                 gamepad::set_axis(cpu, 0, x.parse().unwrap_or(0.0));
                 gamepad::set_axis(cpu, 1, y.parse().unwrap_or(0.0));
             }
-            "peek" => {
-                let at = u32::from_str_radix(value, 16).unwrap_or(0);
-                println!("peek {at:x} = {:#x}", cpu.r32(at));
-            }
+            // `peek:ADDRESS[>OFFSET…]`, hex, read through pointers as `until-memory:` does.
+            "peek" => match read_chain(cpu, value) {
+                Some(found) => println!("peek {value} = {found:#x}"),
+                None => println!("peek {value}: a null pointer on the way"),
+            },
             // `expect:ADDRESS,VALUE[,MASK]`, all in hex: ends the run with an
             // error when the 32-bit value there, masked, differs, so a check
             // can prove the game reached the level or loaded the save it should.

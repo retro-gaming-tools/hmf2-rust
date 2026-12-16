@@ -73,12 +73,6 @@ const WM_LBUTTONDOWN: u32 = 0x201;
 const WM_LBUTTONUP: u32 = 0x202;
 const WM_RBUTTONDOWN: u32 = 0x204;
 const WM_RBUTTONUP: u32 = 0x205;
-const STATS_FRAMES: usize = 120;
-/// The frame counter's panel: its top, where its graph starts below that
-/// (after two lines of text), and the graph's height, a pixel a millisecond.
-const STATS_TOP: f32 = 4.0;
-const STATS_GRAPH_TOP: f32 = 24.0;
-const STATS_GRAPH_HEIGHT: f32 = 50.0;
 /// How long a note from `host::show_note` stays on screen.
 const NOTE_TIME: std::time::Duration = std::time::Duration::from_secs(3);
 const BLEND_NONE: u32 = 0;
@@ -117,6 +111,10 @@ struct GlScreen {
     shown: u32,
     /// Whether the surface went over it.
     overlay_shown: bool,
+    /// The overlay's pixels (`Video::hud`) on the card.
+    hud_texture: u32,
+    /// Whether the overlay goes over the picture.
+    hud_shown: bool,
     swap: unsafe extern "C" fn(Pointer) -> bool,
     /// SDL_GL_GetProcAddress, for the game's own OpenGL calls.
     address: unsafe extern "C" fn(*const c_char) -> Pointer,
@@ -149,6 +147,8 @@ impl GlScreen {
         let create_surface: unsafe extern "C" fn(c_int, c_int, u32) -> Pointer = symbol(library, "SDL_CreateSurface");
         let software_renderer: unsafe extern "C" fn(Pointer) -> Pointer = symbol(library, "SDL_CreateSoftwareRenderer");
         let context = create_context(window);
+        // The OpenGL driver may have put in its own fault handlers.
+        crate::sys::catch_faults();
         if context.is_null() {
             println!("no OpenGL context here, so the processor draws");
             return None;
@@ -162,6 +162,10 @@ impl GlScreen {
                 return None;
             }
             println!("OpenGL {version} on {renderer}");
+            // Anti-aliasing's functions (`GameTarget::bind`); without them the game draws plainly.
+            if recomp_msaa::load(address).is_none() {
+                crate::runlog::line("anti-aliasing: this OpenGL has no multisampled frame buffers");
+            }
             let cover = match Cover::new(&gl) {
                 Ok(cover) => cover,
                 Err(problem) => {
@@ -174,7 +178,7 @@ impl GlScreen {
             if renderer.is_null() {
                 return None;
             }
-            let (frame, overlay) = (gl.texture(gl::LINEAR), gl.texture(gl::NEAREST));
+            let (frame, overlay, hud_texture) = (gl.texture(gl::LINEAR), gl.texture(gl::NEAREST), gl.texture(gl::NEAREST));
             let screen = GlScreen {
                 gl: Box::leak(Box::new(gl)),
                 cover,
@@ -183,6 +187,8 @@ impl GlScreen {
                 surface,
                 shown: 0,
                 overlay_shown: false,
+                hud_texture,
+                hud_shown: false,
                 swap: symbol(library, "SDL_GL_SwapWindow"),
                 address,
                 target: None,
@@ -208,11 +214,18 @@ impl GlScreen {
     /// Swaps the window's buffers and binds the game's frame buffer again, if it
     /// has one. The caller leaves the window's own bound after drawing: Cocoa
     /// needs it bound during the swap.
-    unsafe fn swap_window(&self, window: Pointer) {
+    unsafe fn swap_window(&mut self, window: Pointer) {
         (self.swap)(window);
-        if let Some(target) = self.target.as_ref() {
-            (self.gl.bind_framebuffer)(gl::FRAMEBUFFER, target.framebuffer);
+        if let Some(target) = self.target.as_mut() {
+            target.bind(self.gl);
         }
+    }
+
+    /// The overlay's pixels, for `GameTarget::present`: the cover that draws
+    /// them, their texture, the pixels, and their size.
+    fn hud_pixels(&self, hud: &recomp_hud::Hud) -> Option<(&Cover, u32, *const c_void, (c_int, c_int))> {
+        let pixels = hud.pixels()?;
+        Some((&self.cover, self.hud_texture, pixels.data, (pixels.width, pixels.height)))
     }
 
     /// Where the picture is in a window of this size: x, y, width and height.
@@ -288,7 +301,8 @@ pub struct Video {
     /// A short line over the game and when it began (`host::show_note`).
     note: Option<(String, Instant)>,
     frame_times: VecDeque<f32>,
-    present_time: f32,
+    /// The frame counter and notes, drawn by the `recomp-hud` crate.
+    hud: Option<recomp_hud::Hud>,
     fullscreen: bool,
     /// Whether presenting waits for the display's refresh.
     vsync: bool,
@@ -441,8 +455,8 @@ impl Video {
                 shown_frame: None,
                 stats: false,
                 note: None,
-                frame_times: VecDeque::with_capacity(STATS_FRAMES),
-                present_time: 0.0,
+                frame_times: VecDeque::with_capacity(recomp_hud::FRAMES),
+                hud: recomp_hud::Hud::load(library, sys::symbol),
                 fullscreen,
                 vsync,
                 set_swap_interval: symbol(library, "SDL_GL_SetSwapInterval"),
@@ -591,7 +605,7 @@ impl Video {
     /// it what was drawn to the surface since `clear_overlay`.
     fn present_gl(&mut self, picture: Picture, overlay: bool) {
         self.draw_gl(picture, overlay);
-        if let Some(screen) = self.gl.as_ref() {
+        if let Some(screen) = self.gl.as_mut() {
             unsafe { screen.swap_window(self.window) };
         }
     }
@@ -604,16 +618,16 @@ impl Video {
         if game_frame {
             // A game drawing with OpenGL itself: its frame and the overlay,
             // as the last swap showed them.
-            let overlay = self.stats || self.note_showing();
-            if overlay {
-                self.clear_overlay();
-                if self.stats {
-                    self.draw_stats();
-                }
-                self.draw_note();
+            if let Some((renderer, scale)) = (self.stats || self.note_showing()).then(|| self.hud_for_gl()).flatten() {
+                self.draw_hud(renderer, scale);
             }
         } else {
             self.draw_gl(Picture::Last, overlay);
+        }
+        let hud_drawn = self.stats || self.note_showing();
+        let gl = self.gl.as_ref()?.gl;
+        if let Some(target) = self.gl.as_mut()?.target.as_mut() {
+            unsafe { target.resolve(gl) };
         }
         let screen = self.gl.as_ref()?;
         let (mut width, mut height) = (0, 0);
@@ -621,19 +635,15 @@ impl Video {
         unsafe {
             (screen.size_in_pixels)(self.window, &mut width, &mut height);
             if let Some(target) = screen.target.as_ref() {
-                let drawn = (self.stats || self.note_showing()).then(|| {
-                    (screen.flush)(self.renderer);
-                    let pixels = *((screen.surface as *const u8).add(SURFACE_PIXELS) as *const *const c_void);
-                    (&screen.cover, screen.overlay, pixels)
-                });
+                let drawn = hud_drawn.then(|| self.hud.as_ref().and_then(|hud| screen.hud_pixels(hud))).flatten();
                 target.present(screen.gl, (width, height), drawn);
             }
             pixels = vec![0u8; (width * height * 3) as usize];
             (screen.gl.pixel_store)(gl::PACK_ALIGNMENT, 1);
             (screen.gl.read_pixels)(0, 0, width, height, gl::RGB, gl::UNSIGNED_BYTE, pixels.as_mut_ptr() as *mut c_void);
-            if let Some(target) = screen.target.as_ref() {
-                (screen.gl.bind_framebuffer)(gl::FRAMEBUFFER, target.framebuffer);
-            }
+        }
+        if let Some(target) = self.gl.as_mut()?.target.as_mut() {
+            unsafe { target.bind(gl) };
         }
         // The window's rows come bottom first.
         let rows: Vec<u8> = pixels.chunks((width * 3) as usize).rev().flatten().copied().collect();
@@ -658,6 +668,7 @@ impl Video {
             }
             let (mut width, mut height) = (0, 0);
             (screen.size_in_pixels)(self.window, &mut width, &mut height);
+            let window_height = height;
             (gl.bind_framebuffer)(gl::FRAMEBUFFER, 0);
             (gl.viewport)(0, 0, width, height);
             (gl.disable)(gl::SCISSOR_TEST);
@@ -682,6 +693,16 @@ impl Video {
                 screen.cover.draw(gl, screen.overlay, true, false);
                 (gl.disable)(gl::BLEND);
             }
+            if let Some(pixels) = self.hud.as_ref().filter(|_| screen.hud_shown).and_then(|hud| hud.pixels()) {
+                // Its own corner of the window, at the window's resolution.
+                (gl.viewport)(0, window_height - pixels.height, pixels.width, pixels.height);
+                (gl.bind_texture)(gl::TEXTURE_2D, screen.hud_texture);
+                (gl.tex_image)(gl::TEXTURE_2D, 0, gl::RGBA8 as i32, pixels.width, pixels.height, 0, gl::RGBA, gl::UNSIGNED_BYTE, pixels.data);
+                (gl.enable)(gl::BLEND);
+                (gl.blend_func)(gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
+                screen.cover.draw(gl, screen.hud_texture, true, false);
+                (gl.disable)(gl::BLEND);
+            }
         }
     }
 
@@ -691,10 +712,7 @@ impl Video {
     }
 
     pub fn record_frame(&mut self, milliseconds: f32) {
-        if self.frame_times.len() == STATS_FRAMES {
-            self.frame_times.pop_front();
-        }
-        self.frame_times.push_back(milliseconds);
+        recomp_hud::record_frame(&mut self.frame_times, milliseconds);
     }
 
     /// Shows a line for `NOTE_TIME`, as `host::show_note` asks.
@@ -707,66 +725,28 @@ impl Video {
         self.note.as_ref().is_some_and(|(_, since)| since.elapsed() < NOTE_TIME)
     }
 
-    /// Draws the note in the frame counter's style, below it when it shows.
-    fn draw_note(&self) {
-        const LEFT: f32 = 4.0;
-        const GLYPH: f32 = 8.0;
-        let Some((text, _)) = self.note.as_ref().filter(|_| self.note_showing()) else { return };
-        let top = if self.stats { self.stats_bottom() + 6.0 } else { 4.0 };
-        let line = CString::new(text.as_str()).unwrap_or_default();
-        unsafe {
-            (self.set_blend)(self.renderer, BLEND_ALPHA);
-            (self.set_color)(self.renderer, 0, 0, 0, 225);
-            let panel = [LEFT - 2.0, top - 2.0, text.len() as f32 * GLYPH + 4.0, GLYPH + 4.0];
-            (self.fill_rect)(self.renderer, panel.as_ptr());
-            (self.set_color)(self.renderer, 255, 255, 255, 255);
-            (self.debug_text)(self.renderer, LEFT, top, line.as_ptr());
-            (self.set_blend)(self.renderer, BLEND_NONE);
-        }
+    /// Draws the frame counter, when it's on, and the note, on `renderer`
+    /// with `scale` pixels to a unit.
+    fn draw_hud(&self, renderer: Pointer, scale: f32) {
+        let Some(hud) = self.hud.as_ref() else { return };
+        let note = self.note.as_ref().filter(|_| self.note_showing()).map(|(text, _)| text.as_str());
+        hud.draw(renderer, scale, self.stats.then_some(&self.frame_times), note);
     }
 
-    /// Where the frame counter's panel ends, from the top.
-    fn stats_bottom(&self) -> f32 {
-        STATS_TOP + STATS_GRAPH_TOP + STATS_GRAPH_HEIGHT + 2.0
-    }
-
-    fn draw_stats(&self) {
-        const LEFT: f32 = 4.0;
-        const TOP: f32 = STATS_TOP;
-        const SECOND_LINE: f32 = 11.0;
-        let graph_top = STATS_GRAPH_TOP;
-        const GRAPH_HEIGHT: f32 = STATS_GRAPH_HEIGHT;
-        const THIRTY_FPS: f32 = 1000.0 / 30.0;
-        const GOOD: f32 = THIRTY_FPS + 3.0; // Room for the timer's jitter.
-        const SLOW: f32 = 50.0;
-        let width = STATS_FRAMES as f32;
-        let bottom = TOP + graph_top + GRAPH_HEIGHT;
-        let count = self.frame_times.len().max(1) as f32;
-        let average = self.frame_times.iter().sum::<f32>() / count;
-        let longest = self.frame_times.iter().fold(0.0f32, |a, b| a.max(*b));
-        let text = format!("{:.0} FPS {:.1} ms max {:.0}", 1000.0 / average.max(0.1), average, longest);
-        let text = CString::new(text).unwrap();
-        let shown = CString::new(format!("display {:.1} ms", self.present_time)).unwrap();
-        unsafe {
-            (self.set_blend)(self.renderer, BLEND_ALPHA);
-            (self.set_color)(self.renderer, 0, 0, 0, 225);
-            let panel = [LEFT - 2.0, TOP - 2.0, width + 56.0, graph_top + GRAPH_HEIGHT + 4.0];
-            (self.fill_rect)(self.renderer, panel.as_ptr());
-            for (column, milliseconds) in self.frame_times.iter().enumerate() {
-                let (red, green) = if *milliseconds <= GOOD { (60, 220) } else if *milliseconds <= SLOW { (240, 200) } else { (240, 50) };
-                (self.set_color)(self.renderer, red, green, 60, 255);
-                let x = LEFT + column as f32;
-                (self.draw_line)(self.renderer, x, bottom, x, bottom - milliseconds.min(GRAPH_HEIGHT));
-            }
-            (self.set_color)(self.renderer, 255, 255, 255, 110);
-            for target in [1000.0 / 60.0, THIRTY_FPS] {
-                (self.draw_line)(self.renderer, LEFT, bottom - target, LEFT + width, bottom - target);
-            }
-            (self.set_color)(self.renderer, 255, 255, 255, 255);
-            (self.debug_text)(self.renderer, LEFT, TOP, text.as_ptr());
-            (self.debug_text)(self.renderer, LEFT, TOP + SECOND_LINE, shown.as_ptr());
-            (self.set_blend)(self.renderer, BLEND_NONE);
+    /// Makes the overlay's surface for this window's height and empties it,
+    /// and gives its renderer and the pixels a unit. None without OpenGL (the
+    /// window's own renderer draws the overlay then, a unit a pixel of the
+    /// game's 640x480 picture) or if SDL won't make it.
+    fn hud_for_gl(&mut self) -> Option<(Pointer, f32)> {
+        let screen = self.gl.as_ref()?;
+        let (mut width, mut height) = (0, 0);
+        unsafe { (screen.size_in_pixels)(self.window, &mut width, &mut height) };
+        let fit = self.hud.as_mut()?.fit(height)?;
+        if fit.made {
+            crate::runlog::line(&format!("overlay drawn at the window's resolution: {} pixels a unit, window {width}x{height}", fit.scale));
         }
+        self.hud.as_ref()?.clear(fit.renderer);
+        Some((fit.renderer, fit.scale))
     }
 }
 
@@ -793,21 +773,6 @@ pub fn toggle_stats(cpu: &mut Cpu) {
     }
 }
 
-/// Where the runtime's 640x480 overlay goes over a game's own frame: as
-/// large as fits at 4:3, against the window's top left corner (GL's y from
-/// the bottom).
-fn overlay_area(window: (i32, i32)) -> (i32, i32, i32, i32) {
-    let (_, _, width, height) = gl::letterbox(window, (WIDTH, HEIGHT));
-    (0, window.1 - height, width, height)
-}
-
-#[cfg(test)]
-#[test]
-fn the_overlay_is_at_the_windows_top_left() {
-    assert_eq!(overlay_area((1920, 1080)), (0, 0, 1440, 1080));
-    assert_eq!(overlay_area((1280, 1024)), (0, 64, 1280, 960));
-}
-
 /// The frame buffer a game that draws with OpenGL itself (`opengl.rs`) draws
 /// to, at the size it asked for. Each frame it goes to the window as large as
 /// fits, through the game's hardware gamma ramp, so the window can be any
@@ -828,6 +793,11 @@ struct GameTarget {
     /// The part of the frame to fit into the window in a 4:3 area (a menu's,
     /// `opengl::menu_area`; from the bottom left). None shows it all.
     menu: Option<(i32, i32, i32, i32)>,
+    /// Anti-aliasing (`recomp_msaa`): the game draws into this multisampled copy, with its own
+    /// depth and stencil, which is resolved into `color` before anything reads the frame.
+    samples: recomp_msaa::Multisampled,
+    /// Samples per pixel, as the card allows: 1 is off.
+    level: i32,
 }
 
 /// The viewport the whole frame is drawn with: letterboxed, or, for a menu's
@@ -917,7 +887,8 @@ fn interleave(ramp: &[u16]) -> Vec<u16> {
 
 impl GameTarget {
     /// `array` is the `Cover`'s vertex array, which the gamma pass draws with.
-    unsafe fn new(gl: &Gl, array: u32, width: i32, height: i32) -> Option<GameTarget> {
+    /// `level` is the anti-aliasing (`GameTarget::level`).
+    unsafe fn new(gl: &Gl, array: u32, width: i32, height: i32, level: i32) -> Option<GameTarget> {
         let program = match gl::cover_program(gl, GAMMA_FRAGMENT) {
             Ok(program) => program,
             Err(problem) => {
@@ -955,6 +926,8 @@ impl GameTarget {
             ramp,
             array,
             menu: None,
+            samples: recomp_msaa::Multisampled::new(),
+            level,
         };
         if (gl.check_framebuffer)(gl::FRAMEBUFFER) != gl::FRAMEBUFFER_COMPLETE {
             println!("no {width}x{height} frame buffer, so the game draws to the window");
@@ -964,7 +937,68 @@ impl GameTarget {
         Some(target)
     }
 
-    unsafe fn delete(&self, gl: &Gl) {
+    /// The anti-aliasing samples' shape for this frame.
+    fn shape(&self) -> recomp_msaa::Shape {
+        // The game clears its depth to 1, as OpenGL does by default.
+        recomp_msaa::Shape { width: self.width, height: self.height, count: self.level, far: 1.0 }
+    }
+
+    /// Binds the frame buffer the game draws into: the samples when anti-aliasing is on (made
+    /// at the first bind), else the frame itself. The game's OpenGL state is kept, since the
+    /// crate sets its own while it makes the samples.
+    unsafe fn bind(&mut self, gl: &Gl) {
+        let mut framebuffer = self.framebuffer;
+        if let Some(card) = recomp_msaa::card().filter(|_| self.level > 1) {
+            (gl.push_attrib)(gl::ALL_ATTRIB_BITS);
+            let shape = self.shape();
+            framebuffer = self.samples.drawing(&recomp_msaa::WithStencil(card), shape, self.framebuffer, None).framebuffer;
+            (gl.pop_attrib)();
+        }
+        (gl.bind_framebuffer)(gl::FRAMEBUFFER, framebuffer);
+    }
+
+    /// Brings `color` up to the samples' picture before something reads the frame, and binds
+    /// the frame itself, where the reading happens; `bind` goes back to the samples after.
+    unsafe fn resolve(&mut self, gl: &Gl) {
+        if let Some(card) = recomp_msaa::card() {
+            // The blit takes the scissor and colour mask off: the game's own come back.
+            (gl.push_attrib)(gl::ALL_ATTRIB_BITS);
+            self.samples.resolve(&recomp_msaa::WithStencil(card), self.framebuffer, self.width, self.height);
+            (gl.pop_attrib)();
+        }
+        (gl.bind_framebuffer)(gl::FRAMEBUFFER, self.framebuffer);
+    }
+
+    /// Says in the log how the frame is drawn now, after a `bind`: true when it's as asked
+    /// (multisampled, or plainly with anti-aliasing off).
+    fn log_anti_aliasing(&self) -> bool {
+        let most = recomp_msaa::card().map_or(1, |card| card.most());
+        let drawn = self.level <= 1 || self.samples.multisampled();
+        let how = if self.level <= 1 {
+            "off".to_string()
+        } else if drawn {
+            format!("{}x", self.level)
+        } else {
+            format!("{}x asked, but the samples couldn't be made, so it's drawn plainly", self.level)
+        };
+        crate::runlog::line(&format!("anti-aliasing: {how} ({}x{} frame, the graphics card offers {most}x)", self.width, self.height));
+        drawn
+    }
+
+    /// Changes the anti-aliasing level: the frame keeps its picture, and the next bind makes new
+    /// samples. The frame itself stays bound.
+    unsafe fn set_level(&mut self, gl: &Gl, level: i32) {
+        if let Some(card) = recomp_msaa::card() {
+            (gl.push_attrib)(gl::ALL_ATTRIB_BITS);
+            self.samples.clear(&recomp_msaa::WithStencil(card), self.framebuffer, self.width, self.height);
+            (gl.pop_attrib)();
+        }
+        self.level = level;
+        (gl.bind_framebuffer)(gl::FRAMEBUFFER, self.framebuffer);
+    }
+
+    unsafe fn delete(mut self, gl: &Gl) {
+        self.set_level(gl, 1);
         (gl.bind_framebuffer)(gl::FRAMEBUFFER, 0);
         (gl.delete_framebuffers)(1, &self.framebuffer);
         (gl.delete_renderbuffers)(1, &self.depth);
@@ -978,7 +1012,7 @@ impl GameTarget {
     /// and the cover that draws it. Leaves the game's OpenGL state as it was,
     /// except that the window's frame buffer stays bound: the caller binds the
     /// game's again after swapping or reading the window.
-    unsafe fn present(&self, gl: &Gl, window: (i32, i32), overlay: Option<(&Cover, u32, *const c_void)>) {
+    unsafe fn present(&self, gl: &Gl, window: (i32, i32), overlay: Option<(&Cover, u32, *const c_void, (c_int, c_int))>) {
         let mut saved = [0i32; 4];
         for (value, name) in saved.iter_mut().zip([gl::CURRENT_PROGRAM, gl::VERTEX_ARRAY_BINDING, gl::ACTIVE_TEXTURE, gl::ARRAY_BUFFER_BINDING]) {
             (gl.get_integer)(name, value);
@@ -1008,14 +1042,12 @@ impl GameTarget {
         (gl.uniform_1i)(self.ramp_uniform, 1);
         (gl.bind_vertex_array)(self.array);
         (gl.draw_arrays)(gl::TRIANGLES, 0, 3);
-        if let Some((cover, texture, pixels)) = overlay {
-            // In a 4:3 area so the text keeps its shape, at the window's left
-            // edge: centred, the frame counter and notes stood at the left of
-            // a 4:3 picture that isn't there (user, 2026-11-25).
-            let (x, y, width, height) = overlay_area(window);
-            (gl.viewport)(x, y, width, height);
+        if let Some((cover, texture, pixels, (width, height))) = overlay {
+            // The overlay's own surface, at the window's resolution, in the
+            // window's top left corner.
+            (gl.viewport)(0, window.1 - height, width, height);
             (gl.bind_texture)(gl::TEXTURE_2D, texture);
-            (gl.tex_image)(gl::TEXTURE_2D, 0, gl::RGBA8 as i32, WIDTH, HEIGHT, 0, gl::RGBA, gl::UNSIGNED_BYTE, pixels);
+            (gl.tex_image)(gl::TEXTURE_2D, 0, gl::RGBA8 as i32, width, height, 0, gl::RGBA, gl::UNSIGNED_BYTE, pixels);
             // SDL blended onto nothing, so the colours are already multiplied
             // by their alpha.
             (gl.enable)(gl::BLEND);
@@ -1081,50 +1113,82 @@ impl Video {
 
     /// What the game drew this frame, read from the back buffer before the
     /// swap: RGB, top row first.
-    pub fn game_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let screen = self.gl.as_ref()?;
+    pub fn game_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         let (width, height) = self.drawable_size();
         let mut pixels = vec![0u8; (width * height * 3) as usize];
-        unsafe {
-            (screen.gl.pixel_store)(gl::PACK_ALIGNMENT, 1);
-            (screen.gl.read_pixels)(0, 0, width, height, gl::RGB, gl::UNSIGNED_BYTE, pixels.as_mut_ptr() as *mut c_void);
-            (screen.gl.pixel_store)(gl::PACK_ALIGNMENT, 4); // OpenGL's default, which the game expects.
-        }
+        self.reading_frame(|gl| unsafe {
+            (gl.pixel_store)(gl::PACK_ALIGNMENT, 1);
+            (gl.read_pixels)(0, 0, width, height, gl::RGB, gl::UNSIGNED_BYTE, pixels.as_mut_ptr() as *mut c_void);
+            (gl.pixel_store)(gl::PACK_ALIGNMENT, 4); // OpenGL's default, which the game expects.
+        })?;
         let rows: Vec<u8> = pixels.chunks((width * 3) as usize).rev().flatten().copied().collect();
         Some((width as u32, height as u32, rows))
     }
 
+    /// Runs `read` on the game's frame as it is now, with anti-aliasing's samples resolved into
+    /// it first: the game's own `glReadPixels` and `glCopyTex*Image2D` (`opengl::from_frame`)
+    /// and a script's pictures. None without OpenGL.
+    pub fn reading_frame<T>(&mut self, read: impl FnOnce(&Gl) -> T) -> Option<T> {
+        let screen = self.gl.as_mut()?;
+        let gl = screen.gl;
+        let Some(target) = screen.target.as_mut() else { return Some(read(gl)) };
+        unsafe {
+            target.resolve(gl);
+            let result = read(gl);
+            target.bind(gl);
+            Some(result)
+        }
+    }
+
+    /// The anti-aliasing level the game's frame is drawn with now (1 is off), and the most the
+    /// graphics card offers (1 when none, or without OpenGL).
+    pub fn anti_aliasing(&self) -> (i32, i32) {
+        let level = self.gl.as_ref().and_then(|screen| screen.target.as_ref()).map_or(1, |target| target.level);
+        (level, recomp_msaa::card().map_or(1, |card| card.most()))
+    }
+
+    /// Draws the game's frame with `level` samples per pixel from the next frame on (capped at
+    /// what the card offers); what it shows now stays. False when the samples couldn't be made,
+    /// so the frame is drawn plainly.
+    pub fn set_anti_aliasing(&mut self, level: i32) -> bool {
+        let Some(screen) = self.gl.as_mut() else { return level <= 1 };
+        let gl = screen.gl;
+        let level = recomp_msaa::card().map_or(1, |card| card.level(level));
+        let Some(target) = screen.target.as_mut() else { return level <= 1 };
+        unsafe {
+            target.set_level(gl, level);
+            target.bind(gl);
+        }
+        target.log_anti_aliasing()
+    }
+
     /// Shows the frame the game drew; `menu` as `GameTarget::menu`.
     pub fn swap_game_frame(&mut self, menu: Option<(i32, i32, i32, i32)>) {
-        if let Some(target) = self.gl.as_mut().and_then(|screen| screen.target.as_mut()) {
-            target.menu = menu;
-        }
-        let started = Instant::now();
-        let overlay = self.stats || self.note_showing();
-        if overlay {
-            self.clear_overlay();
-            if self.stats {
-                self.draw_stats();
+        if let Some(screen) = self.gl.as_mut() {
+            let gl = screen.gl;
+            if let Some(target) = screen.target.as_mut() {
+                target.menu = menu;
+                unsafe { target.resolve(gl) };
             }
-            self.draw_note();
+        }
+        let hud = (self.stats || self.note_showing()).then(|| self.hud_for_gl()).flatten();
+        if let Some((renderer, scale)) = hud {
+            self.draw_hud(renderer, scale);
         }
         if let Some(screen) = self.gl.as_ref() {
             if let Some(target) = screen.target.as_ref() {
                 let (mut width, mut height) = (0, 0);
                 unsafe {
                     (screen.size_in_pixels)(self.window, &mut width, &mut height);
-                    let drawn = overlay.then(|| {
-                        (screen.flush)(self.renderer);
-                        let pixels = *((screen.surface as *const u8).add(SURFACE_PIXELS) as *const *const c_void);
-                        (&screen.cover, screen.overlay, pixels)
-                    });
+                    let drawn = hud.and_then(|_| self.hud.as_ref().and_then(|hud| screen.hud_pixels(hud)));
                     target.present(screen.gl, (width, height), drawn);
                 }
             }
+        }
+        if let Some(screen) = self.gl.as_mut() {
             unsafe { screen.swap_window(self.window) };
         }
         let now = Instant::now();
-        self.present_time = (now - started).as_secs_f32() * 1000.0;
         let since = (now - self.last_present).as_secs_f32() * 1000.0;
         self.record_frame(since);
         self.last_present = now;
@@ -1140,10 +1204,21 @@ impl Video {
             let same = screen.target.as_ref().is_some_and(|target| (target.width, target.height) == (width, height));
             if !same {
                 unsafe {
-                    if let Some(old) = screen.target.take() {
-                        old.delete(screen.gl);
+                    // A new size keeps the level; the first frame takes the launcher's (or
+                    // `--msaa`), as far as the card goes.
+                    let level = match screen.target.take() {
+                        Some(old) => {
+                            let level = old.level;
+                            old.delete(screen.gl);
+                            level
+                        }
+                        None => recomp_msaa::card().map_or(1, |card| card.level(recomp_msaa::chosen(1))),
+                    };
+                    screen.target = GameTarget::new(screen.gl, screen.cover.array, width, height, level);
+                    if let Some(target) = screen.target.as_mut() {
+                        target.bind(screen.gl);
+                        target.log_anti_aliasing();
                     }
-                    screen.target = GameTarget::new(screen.gl, screen.cover.array, width, height);
                 }
             }
         }
@@ -1505,6 +1580,23 @@ fn toggle_vsync(cpu: &mut Cpu) {
     crate::host::show_note(cpu, &format!("VSync {} ({key})", if on { "on" } else { "off" }));
 }
 
+/// Steps anti-aliasing to the next level the graphics card offers (off, 2x, 4x, 8x), says which,
+/// and keeps it for the next start, as the launcher's row would. Scripted runs don't keep it.
+fn step_anti_aliasing(cpu: &mut Cpu) {
+    use crate::host::hotkeys;
+    let Some(video) = cpu.host.video.as_mut() else { return };
+    let (now, most) = video.anti_aliasing();
+    let level = recomp_msaa::next(now, most);
+    let drawn = video.set_anti_aliasing(level);
+    let (level, _) = video.anti_aliasing();
+    if !cpu.host.script.scripted && most > 1 {
+        crate::host::launcher::save_setting(cpu.host.title, "msaa", &level.to_string());
+    }
+    let key = hotkeys::display_name(hotkeys::key(hotkeys::ANTI_ALIASING));
+    let note = if drawn { recomp_msaa::note(level, most, &key) } else { format!("Anti-aliasing {level}x failed here ({key})") };
+    crate::host::show_note(cpu, &note);
+}
+
 /// A script's `hotkey:NAME` step: does what pressing that hotkey's key does.
 pub fn script_hotkey(cpu: &mut Cpu, name: &str) {
     use crate::host::hotkeys;
@@ -1525,6 +1617,7 @@ fn run_hotkey(cpu: &mut Cpu, hotkey: Option<usize>, down: bool) -> bool {
         return true;
     }
     match hotkey {
+        hotkeys::ANTI_ALIASING => step_anti_aliasing(cpu),
         hotkeys::STATS => toggle_stats(cpu),
         hotkeys::VSYNC => toggle_vsync(cpu),
         // The HUD size is the port's; the game binds nothing to F8.
@@ -1580,16 +1673,14 @@ pub fn pump(cpu: &mut Cpu) {
             });
             if let Some(picture) = picture {
                 let started = Instant::now();
-                let overlay = video.stats || video.note_showing();
-                if overlay {
-                    video.clear_overlay();
+                let hud = (video.stats || video.note_showing()).then(|| video.hud_for_gl()).flatten();
+                if let Some((renderer, scale)) = hud {
+                    video.draw_hud(renderer, scale);
                 }
-                if video.stats {
-                    video.draw_stats();
+                if let Some(screen) = video.gl.as_mut() {
+                    screen.hud_shown = hud.is_some();
                 }
-                video.draw_note();
-                video.present_gl(picture, overlay);
-                video.present_time += (started.elapsed().as_secs_f32() * 1000.0 - video.present_time) * 0.05;
+                video.present_gl(picture, false);
                 cpu.host.presented += started.elapsed().as_secs_f64();
                 video.last_present = Instant::now();
             }
@@ -1609,17 +1700,17 @@ pub fn pump(cpu: &mut Cpu) {
                 (video.set_color)(video.renderer, 0, 0, 0, 255);
                 (video.render_clear)(video.renderer);
                 (video.render_texture)(video.renderer, video.texture, std::ptr::null(), std::ptr::null());
-                if video.stats {
-                    video.draw_stats();
-                }
-                video.draw_note();
+                video.draw_hud(video.renderer, 1.0);
                 (video.render_present)(video.renderer);
             }
-            // Smoothed, so the number can be read.
-            video.present_time += (started.elapsed().as_secs_f32() * 1000.0 - video.present_time) * 0.05;
             cpu.host.presented += started.elapsed().as_secs_f64();
             video.last_present = Instant::now();
         }
     }
     cpu.host.video = Some(video);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 }

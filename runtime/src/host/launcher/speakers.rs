@@ -15,7 +15,15 @@ const FRAME_BYTES: usize = 4 * std::mem::size_of::<f32>();
 const PANEL: [f32; 4] = [MARGIN, 36.0, WIDTH - 2.0 * MARGIN, 182.0];
 /// The speakers' places on the page, in `SPEAKERS`' order: as in the room,
 /// with the listener in the middle.
-const BOXES: [[f32; 4]; 4] = [[34.0, 122.0, 100.0, 20.0], [186.0, 122.0, 100.0, 20.0], [34.0, 184.0, 100.0, 20.0], [186.0, 184.0, 100.0, 20.0]];
+const BOXES: [[f32; 4]; 4] = [[34.0, 146.0, 100.0, 20.0], [186.0, 146.0, 100.0, 20.0], [34.0, 186.0, 100.0, 20.0], [186.0, 186.0, 100.0, 20.0]];
+/// The text under the title: where it starts, how far apart its lines are, and
+/// the most there are (three messages of two lines each).
+const LINES_TOP: f32 = PANEL[1] + 22.0;
+const LINE_STEP: f32 = font::SMALL.height;
+const MOST_LINES: usize = 6;
+/// The line saying what plays, and the listener in the middle.
+const DOING_Y: f32 = 131.0;
+const YOU_Y: f32 = 170.0;
 
 fn say(text: &str) {
     println!("speaker test: {text}");
@@ -50,25 +58,25 @@ fn page(sdl: &Sdl, game: &Game, lines: &[(String, bool)], frame: u64, circle: bo
     sdl.panel(PANEL, false);
     let left = MARGIN + 4.0;
     sdl.write(left, PANEL[1] + 6.0, "Speaker test", theme().value);
-    let mut y = PANEL[1] + 20.0;
+    let mut y = LINES_TOP;
     for (line, bad) in lines {
         for part in wrap(line, SMALL_LONGEST).into_iter().take(2) {
             sdl.write_small(left, y, &part, if *bad { theme().bad } else { theme().text });
-            y += 8.0;
+            y += LINE_STEP;
         }
     }
     let (lit, doing) = showing(frame, circle);
-    sdl.write_small((WIDTH - doing.len() as f32 * CHARACTER * SMALL) / 2.0, 108.0, &doing, theme().value);
+    sdl.write_small((WIDTH - font::SMALL.text_width(&doing)) / 2.0, DOING_Y, &doing, theme().value);
     for (speaker, area) in BOXES.iter().enumerate() {
         let chosen = lit == Some(speaker);
         sdl.panel(*area, chosen);
         let label = SPEAKERS[speaker];
         let [x, y, width, height] = *area;
-        sdl.write_small(x + (width - label.len() as f32 * CHARACTER * SMALL) / 2.0, y + (height - CHARACTER * SMALL) / 2.0, label, theme().text);
+        sdl.write_small(x + (width - font::SMALL.text_width(label)) / 2.0, y + (height - font::SMALL.height) / 2.0, label, theme().text);
     }
-    sdl.write_small((WIDTH - 3.0 * CHARACTER * SMALL) / 2.0, 160.0, "You", theme().dim);
+    sdl.write_small((WIDTH - font::SMALL.text_width("You")) / 2.0, YOU_Y, "You", theme().dim);
     let hint = format!("Esc, B or a click: {leave}");
-    sdl.write_small((WIDTH - hint.len() as f32 * CHARACTER * SMALL) / 2.0, HEIGHT - 14.0, &hint, theme().dim);
+    sdl.write_small((WIDTH - font::SMALL.text_width(&hint)) / 2.0, HEIGHT - 14.0, &hint, theme().dim);
 }
 
 /// With no device (`RECOMP_HEADLESS`): one round, each part's loudest samples.
@@ -189,8 +197,9 @@ pub(super) fn picture(game: &Game, name: &str) {
     };
     let test = SpeakerTest::new();
     let lines = [
-        ("Device: HDMI / DisplayPort 5.1 (pipewire)".to_string(), false),
-        ("The system offers 6 channels at 48000 Hz.".to_string(), false),
+        // Long ones, so that the picture shows the page at its fullest.
+        ("Device: 2 - DENON-AVR (AMD High Definition Audio Device) (wasapi)".to_string(), false),
+        ("The system offers 2 channels: rear speakers need 4 or more.".to_string(), true),
         (renderer_line(&test), !test.has_circle()),
     ];
     TAKING_PICTURE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -203,6 +212,18 @@ pub(super) fn picture(game: &Game, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_speaker_tests_text_and_boxes_stay_clear_of_each_other() {
+        let small = font::SMALL.height;
+        assert!(LINES_TOP >= PANEL[1] + 6.0 + font::NORMAL.height, "under the title");
+        assert!(LINE_STEP >= small, "the lines of text overlap");
+        assert!(LINES_TOP + MOST_LINES as f32 * LINE_STEP <= DOING_Y, "the text runs into what's playing");
+        for [_, y, _, height] in BOXES {
+            assert!(y >= DOING_Y + small && height >= small && y + height <= PANEL[1] + PANEL[3]);
+            assert!(y + height <= YOU_Y || y >= YOU_Y + small);
+        }
+    }
 
     #[test]
     fn the_circling_noise_lights_the_speaker_it_is_nearest_to() {

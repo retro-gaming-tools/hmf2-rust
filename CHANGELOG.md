@@ -2,6 +2,20 @@
 
 Newest first. Each version has a tag `v<version>`, and `./changes.sh <old> <new>` shows the full diff between two of them.
 
+## 0.7-beta (2026-12-16)
+
+- Every controller button can be bound in the game's own Controls menu, A and B included, and any share, paddle or touchpad buttons your controller has: click an action's key, click it again so that it waits, then press the button. The left stick's four directions can be bound the same way, so it can turn instead of strafe. Your binds are kept, and *Default* brings back the controller's standard layout at once.
+- Anti-aliasing (MSAA 2x, 4x or 8x) smooths the edges of everything the game draws: a row on the launcher's *Graphics* tab, **F1** while you play, or `--msaa=2`, `4` or `8`.
+- The launcher has tabs: *Main*, *Graphics*, *Sound*, *Hotkeys* and *Advanced*. Change tab with LB and RB, Q and E, or a click. *Field of view* is now on *Graphics*, the speaker test on *Sound*, and *Skip launcher next time* on *Advanced*.
+- *Quit* in the launcher keeps your settings too, not only *Start game*.
+- VSync is off by default for new installations, with a row on the *Graphics* tab beside **F7**. A setting saved by an earlier version stays as it was.
+- The echo with the *EAX* and *EAX2* drivers now follows the rooms' presets more closely: far sounds are wetter, and with *EAX* the echo is quieter than before. The ambience under water has no hiss.
+- A new frame counter (**F10**): frames a second, the frame time and a graph of the last frames.
+- The speaker test's lines no longer overlap.
+- The *Hotkeys* tab lists the keys in their order.
+- The game's memory is reused when it's freed, so long sessions don't fill it, and on Linux a crash now leaves a report in `fakk2-rust.log`.
+- The README describes matrix surround, set in the console with `s_speaker_type 2`.
+
 ## 0.6.1-beta (2026-12-08)
 
 - Crackling in the sound is fixed: a little less sound was made than the sound card played, and the gaps that left could be heard.

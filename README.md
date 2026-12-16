@@ -16,38 +16,53 @@ The coding was done by AI (Claude, by Anthropic). The testing was done by a huma
 - **Native on Windows and Linux** (AppImage): no Wine or compatibility settings.
 - **Easy installation from the CD**: the port installs the game from a drive, a disc image or copied files, adds patch 1.02 where needed, and offers the CD's languages.
 - **A launcher** in the look of the game, which finds and checks your game files.
-- **VSync on or off**, switched with F7 while you play.
+- **VSync on or off**, in the launcher's Graphics tab or with F7 while you play.
+- **Anti-aliasing** (MSAA 2x, 4x or 8x) for smooth edges, in the launcher's Graphics tab or with F1 while you play.
 
 ## The launcher
 
 ![The launcher](release/launcher.png)
 
-The launcher opens before the game. Your choices are saved in `fakk2-rust.settings.ini` beside the program (beside the `.AppImage` file on Linux), and `--play` on the command line skips the launcher.
+The launcher opens before the game. Your choices are saved in `fakk2-rust.settings.ini` beside the program (beside the `.AppImage` file on Linux; see *Files kept* under the *Advanced* tab), and `--play` on the command line skips the launcher.
 
-- **Game files**: where your copy of the game is. Click *Choose folder...* or press Enter to pick a folder, or drop a folder or disc image onto the window. The line below it says whether the game files were found and are the right version (patch 1.02), and whether they're an installed game or a CD.
+The settings are on tabs along the top: **Main**, **Graphics**, **Sound**, **Hotkeys** and **Advanced**. Change tab with LB and RB on a controller, Q and E, Page Up and Page Down, Ctrl+Tab (with Shift to go back), or a click on the tab. Escape or B goes back to *Main*, and leaves the launcher from there. *Start game* and *Quit* stay at the bottom of every tab. Both keep the settings for the next start.
+
+**Main**
+
+- **Game files** (information only): where your copy of the game is. The line below it says whether the game files were found and are the right version (patch 1.02), and whether they're an installed game or a CD.
+- **Choose folder...**: pick a folder in a dialog. You can also drop a folder or disc image onto the window.
 - **Choose a disc image or game file**: pick any file of the game, or a disc image of the CD.
 - **Add patch 1.02**: shown only for a CD whose program isn't 1.02 yet. Pick the UK patch (`hmf2uk102.zip`) or the US patch (`fakk2p2.zip`): the zip, the program in it (`HMF2_UK_102.exe`, `fakk2_102.exe`), or its unpacked `Disk1` folder.
-- **Display**: *Window* or *Fullscreen*.
 - **Language**: *As installed* keeps the language your copy has. With a CD chosen as the game files, its language packs are offered too: *English*, *Deutsch*, *Francais*, *Espanol* or *Italiano* from a CD with several, *English* or *Russian* from a CD of one language (*CD's own* for one the port doesn't know). While the row is chosen, the lines at the bottom name the disc the languages come from.
 - **Left stick**: *Light push walks* (the default) makes a light push of the controller's left stick walk and a full push run, in any direction, while the game's *Always run* is on; it moves diagonally when the stick is more than about 22 degrees off straight ahead, back or sideways. While crouching, Julie rolls sideways only when the stick is within about 30 degrees of straight left or right, and crawls forward or back otherwise. *Original* moves at one speed however far the stick is pushed and takes each of its two axes by itself, as in the original, so a small push to the side already moves diagonally. See *Controller* below.
-- **Skip launcher next time**: *On* starts the game straight away from then on. `--launcher` on the command line, or Shift held while the port starts, brings the launcher back.
-- **Hotkeys...**: change the port's own keys (frame counter, fullscreen, HUD size, VSync) or controller buttons for them: choose a row, press the new key; Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back the keys below.
-- **Advanced settings...** opens a second page, described below.
-- **Start game** and **Quit**. When something is wrong with the game files, or installing, unpacking or copying fails, the whole message is shown on a page of its own (Up and Down or the wheel scroll a long one); *Start game* shows it again. *Copy to clipboard* on that page (or C, or X on a controller) copies the message with the version number, to paste into a report; on Linux, paste it before closing the launcher unless your desktop keeps a clipboard history.
 
-### Advanced settings
+**Graphics**
 
-*Back* or Escape returns to the first page.
-
+- **Display**: *Window* or *Fullscreen*.
+- **Anti-aliasing**: *Off* (the default), *2x*, *4x* or *8x* smooths the edges of everything the game draws, the higher the smoother and the more work for the graphics card. A card that offers fewer samples gets its most. The same as F1 in the game; `--msaa=2`, `4` or `8` on the command line sets it too.
+- **VSync**: *Off* by default; *On* shows each picture at the screen's refresh, so none is torn. The same as F7 in the game.
 - **Field of view**: how wide the view is on a wide screen. *Automatic* (the default) caps the horizontal angle at 100 degrees up to 16:9 and allows more on wider screens, such as about 108 degrees at 21:9. *90*, *95*, *100* or *105 degrees* cap it at that angle on every screen; *Full height* widens a wide screen by its whole aspect. A 4:3 screen always sees what the original showed.
-- **Files kept** (Linux only): where the port keeps its own files (settings, logs, the controller's binds, and an unpacked, installed or copied game), beside the program or in the usual Linux folders. A change counts at once and saves the settings; files already there aren't moved, and the running program's log stays where it was opened.
+
+**Sound**
+
 - **Speaker test...**: checks your surround system; see *Speaker test* below.
+
+**Hotkeys**
+
+- Change the port's own keys (anti-aliasing, VSync, HUD size, frame counter, fullscreen, listed in the order of their keys) or controller buttons for them: choose a row, press the new key or button (Escape or B cancels); Delete, Backspace or X turns a hotkey off, and *Reset to defaults* brings back the keys below. While a row waits for its key, every key and button is taken for it, so the tab keys can be chosen as hotkeys too.
+
+**Advanced**
+
+- **Skip launcher next time**: *On* starts the game straight away from then on. `--launcher` on the command line, or Shift held while the port starts, brings the launcher back.
+- **Files kept** (Linux only): where the port keeps its own files (settings, logs, the controller's binds, and an unpacked, installed or copied game), beside the program or in the usual Linux folders. A change counts at once and saves the settings; files already there aren't moved, and the running program's log stays where it was opened.
+
+When something is wrong with the game files, or installing, unpacking or copying fails, the whole message is shown on a page of its own (Up and Down or the wheel scroll a long one); *Start game* shows it again. *Copy to clipboard* on that page (or C, or X on a controller) copies the message with the version number, to paste into a report; on Linux, paste it before closing the launcher unless your desktop keeps a clipboard history.
 
 The two lines at the bottom give hints, such as where more languages come from.
 
-The launcher works with the mouse, the keyboard (arrow keys to choose and change, Enter to confirm, Escape to quit) and a controller (d-pad to choose and change, A to confirm, Start to start the game, B to quit).
+The launcher works with the mouse, the keyboard (arrow keys to choose and change, Enter to confirm, Escape to go back or quit) and a controller (d-pad to choose and change, A to confirm, Start to start the game, B to go back or quit, LB and RB to change tab).
 
-In the game, **F11** switches between fullscreen and a window, **F10** shows or hides a frame counter, and **F8** steps the HUD's size through Original, 75%, 100%, 125% and 150%, with a short note saying which (*100%* covers the share of the screen the original HUD had at 640 x 480; the choice is kept for the next start). **F7** turns VSync off and on, with a short note saying which: on (the default) shows each picture at the screen's refresh, so none is torn, and the frame rate follows the screen, such as 60 frames a second on a 60 Hz screen; off shows each picture at once, at 90 frames a second, and it can tear. The game's own `r_swapInterval` console setting does nothing. The choice is kept for the next start, and `--vsync=off` or `--vsync=on` on the command line sets it too. **The hotkeys belong to the port**: the game never sees them. Move or turn them off with the launcher's *Hotkeys...* row if you need those keys. The game's own keys stay as they were, such as **F6** for a quick save and **F9** to load it.
+In the game, **F11** switches between fullscreen and a window, **F10** shows or hides a frame counter, and **F8** steps the HUD's size through Original, 75%, 100%, 125% and 150%, with a short note saying which (*100%* covers the share of the screen the original HUD had at 640 x 480; the choice is kept for the next start). **F7** turns VSync off and on, with a short note saying which: on shows each picture at the screen's refresh, so none is torn, and the frame rate follows the screen, such as 60 frames a second on a 60 Hz screen; off (the default; a setting saved by an earlier version stays on) shows each picture at once, at 90 frames a second, and it can tear (turn it on if you see tearing). The game's own `r_swapInterval` console setting does nothing. The choice is kept for the next start, and `--vsync=off` or `--vsync=on` on the command line sets it too. **F1** steps anti-aliasing through Off, 2x, 4x and 8x (as far as the graphics card goes), with a short note saying which; the choice is kept for the next start. **The hotkeys belong to the port**: the game never sees them. Move or turn them off on the launcher's *Hotkeys* tab if you need those keys. The game's own keys stay as they were, such as **F6** for a quick save and **F9** to load it.
 
 ## Supported versions
 
@@ -109,6 +124,7 @@ What to choose:
 | *Surround* | Four speakers, front and rear |
 | *Quad Speakers* (*Vierfach-Lautsprecher*) | The same as *Surround*. In the original this setting appears to have given plain stereo |
 
+- **Matrix surround** (console only): `s_speaker_type 2` in the console, then `snd_restart`, puts the rear sounds into the two stereo channels, out of phase, for a receiver that decodes surround from stereo (such as Dolby Pro Logic). It's the port's own encoding, and how well the rear sounds come back depends on the receiver. The game keeps it for the next start; `s_speaker_type 0` goes back to *Normal*.
 - **No 5.1**: the game has none. With four speakers, music and menu sounds stay in front, and the centre speaker and the subwoofer stay silent. The system has to offer the rear speakers: on Windows, set the output's speaker setup to 5.1 (Sound settings, *More sound settings*, *Playback*, *Configure*); on Linux, choose a 5.1 surround profile for the output in the desktop's sound settings.
 
 **Sound Driver** stands for the kinds of sound card the game knew. No such card is needed: the port offers all four on any system, and they differ mainly in the echo.
@@ -130,13 +146,13 @@ The 3D sound, the reverb and the headphone sound are made by [OpenAL Soft](https
 
 ### Speaker test
 
-Open it with the launcher's *Advanced settings...*, then *Speaker test...*; `--speaker-test` on the command line plays it instead of the game (in Steam: *Properties*, *Launch Options*). It beeps on the front left, front right, rear left and rear right speakers in turn, then lets a noise go once round you, and lights the speaker you should be hearing. The centre speaker and the subwoofer stay silent. It repeats until you press Esc, B on a controller, or click. It writes what your sound device offers to `fakk2-rust.log`.
+Open it with the launcher's *Sound* tab, then *Speaker test...*; `--speaker-test` on the command line plays it instead of the game (in Steam: *Properties*, *Launch Options*). It beeps on the front left, front right, rear left and rear right speakers in turn, then lets a noise go once round you, and lights the speaker you should be hearing. The centre speaker and the subwoofer stay silent. It repeats until you press Esc, B on a controller, or click. It writes what your sound device offers to `fakk2-rust.log`.
 
 For the rear speakers, the system has to offer them, as for the game itself (see *Sound* above).
 
 ### Controller
 
-In the game, the controller plays as below. The binds are written by the port into `fakk2-rust-pad.cfg` (in the port's files folder) and run at each start; binds you change in the game's own Controls menu are kept by the game.
+In the game, the controller plays as below. You can change them in the game's own Controls menu: press A on an action's key to select it, press A again so that it waits, then press the button. The left stick's four directions can be chosen the same way: push the stick while the key waits. So it can turn instead of strafe, with *Turn Left* and *Turn Right*; a direction is on or off, so it turns at one speed, and the menu shows it as an arrow key, which is what the game takes it for. The right stick can't be chosen. The menu shows two keys for each action, so a controller button can be hidden behind a keyboard key and a mouse button, as *Use* is. Every button and the d-pad can be chosen, A and B too, and any share, paddle or touchpad buttons your controller has; Start cancels. The menu names them JOY1, JOY2 and so on. Your changes are kept by the game; *Default* in the Controls menu brings back the binds below, with the game's own keys.
 
 | Control | Does |
 |---|---|
@@ -159,9 +175,9 @@ In the game, the controller plays as below. The binds are written by the port in
 | D-pad left | Defence (shields) |
 | Start | Menu (Escape) |
 
-In the menus, both sticks move the pointer, A clicks, and B or Start go back.
+In the menus, both sticks move the pointer, A clicks, and B or Start go back (while the Controls menu waits for a button, only Start does).
 
-The port's own hotkeys, such as VSync (**F7** on the keyboard), have no buttons of their own; give them one with the launcher's *Hotkeys...* row.
+The port's own hotkeys, such as VSync (**F7** on the keyboard), have no buttons of their own; give them one on the launcher's *Hotkeys* tab.
 
 ## Known limits
 
@@ -250,6 +266,8 @@ Each `.rs` file in `mods/` is hand-written Rust, and a `pub fn f_XXXXXXXX(cpu: &
 ## Licence
 
 The recompiler, the runtime, the mods and the build scripts are under the MIT licence in `LICENSE`.
+
+The launcher's text is drawn in two bitmap fonts that are built into the program: Unscii-16 by Viznut (https://github.com/viznut/unscii, public domain; see `host/assets/Unscii-LICENSE.txt`) and Spleen by Frederic Cambus (https://github.com/fcambus/spleen, BSD 2-Clause; its licence is in `host/assets/Spleen-LICENSE.txt`).
 
 The code in `src/code/` is translated from the program files of the original game, including the Microsoft C runtime it comes with. That code belongs to its rights holders, so no licence is granted for it here. This project isn't affiliated with or endorsed by them. Please buy the game.
 

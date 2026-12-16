@@ -22,7 +22,7 @@
 //! launcher's saved value (kept by file name and number) starts at *Automatic*
 //! for everyone.
 //!
-//! launcher-choice-advanced: Field of view = *Automatic | 90 degrees | 95 degrees | 100 degrees | 105 degrees | Full height
+//! launcher-choice: graphics: Field of view = *Automatic | 90 degrees | 95 degrees | 100 degrees | 105 degrees | Full height
 
 use crate::code::*;
 use recomp_runtime::{host, Cpu};

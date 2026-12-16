@@ -20,12 +20,14 @@ const ALC_OUTPUT_MODE_SOFT: i32 = 0x19ac;
 const ALC_STEREO_BASIC_SOFT: i32 = 0x19ae;
 const ALC_STEREO_SOFT: i32 = 0x1501;
 const ALC_QUAD_SOFT: i32 = 0x1503;
+const ALC_5POINT1_SOFT: i32 = 0x1504;
 const ALC_FLOAT_SOFT: i32 = 0x1406;
 const AL_NONE: i32 = 0;
 const AL_TRUE: i32 = 1;
 const AL_SOURCE_RELATIVE: i32 = 0x202;
 const AL_POSITION: i32 = 0x1004;
 const AL_LOOPING: i32 = 0x1007;
+const AL_PITCH: i32 = 0x1003;
 const AL_BUFFER: i32 = 0x1009;
 const AL_FORMAT_MONO16: i32 = 0x1101;
 const AL_FORMAT_STEREO_FLOAT32: i32 = 0x1_0011;
@@ -82,12 +84,16 @@ pub enum Layout {
     /// Left and right with the rear speakers' sound encoded in them
     /// (`matrix`).
     Matrix,
+    /// Front left, front right, centre, subwoofer, surround left, surround
+    /// right (5.1, in the order of Windows' and SDL's channels).
+    Surround,
 }
 
 impl Layout {
     /// The channels of what's rendered.
     pub fn channels(self) -> usize {
         match self {
+            Layout::Surround => 6,
             Layout::Quad => 4,
             Layout::Stereo | Layout::Headphones | Layout::Matrix => 2,
         }
@@ -100,6 +106,7 @@ impl Layout {
             Layout::Stereo => (ALC_STEREO_SOFT, ALC_STEREO_BASIC_SOFT, 0),
             Layout::Headphones => (ALC_STEREO_SOFT, ALC_STEREO_HRTF_SOFT, 1),
             Layout::Quad | Layout::Matrix => (ALC_QUAD_SOFT, ALC_QUAD_SOFT, 0),
+            Layout::Surround => (ALC_5POINT1_SOFT, ALC_5POINT1_SOFT, 0),
         }
     }
 }
@@ -197,6 +204,7 @@ functions! {
     buffer_data = "alBufferData": fn(u32, i32, *const c_void, i32, i32);
     source_i = "alSourcei": fn(u32, i32, i32);
     source_3f = "alSource3f": fn(u32, i32, f32, f32, f32);
+    source_f = "alSourcef": fn(u32, i32, f32);
     source_play = "alSourcePlay": fn(u32);
     source_stop = "alSourceStop": fn(u32);
     source_3i = "alSource3i": fn(u32, i32, i32, i32, i32);
@@ -448,6 +456,17 @@ impl Renderer {
     /// Only the direction counts.
     pub fn placed_stream(&mut self, playback: Playback, rate: u32, place: [f32; 3]) -> Result<Stream, String> {
         self.start(playback, rate, Way::Placed(place))
+    }
+
+    /// Plays a stream faster or slower from now on: 1.0 is its own rate, 2.0 an
+    /// octave up. For a sound whose frequency is set while it plays, and for
+    /// Doppler shifts; the caller's own count of where the sound is follows
+    /// the same factor.
+    pub fn set_pitch(&mut self, stream: Stream, pitch: f32) {
+        if self.streams.contains_key(&stream.source) {
+            self.current();
+            unsafe { (self.al.functions.source_f)(stream.source, AL_PITCH, pitch.clamp(0.01, 16.0)) };
+        }
     }
 
     /// Moves a `placed_stream`.

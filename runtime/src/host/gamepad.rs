@@ -10,6 +10,16 @@
 //! While a menu is up (`opengl::menu_shown`), the joystick reads as centred
 //! and both sticks move the menu's pointer: South clicks, East goes back.
 //! Start is Escape everywhere: the menu in play, back in a menu.
+//!
+//! While a row of the game's Controls menu waits for a key (`BIND_WAITING`),
+//! every other button reports as itself, A and B included, so each can be
+//! bound there; Start cancels. Buttons already held when the wait began, such
+//! as the A that clicked the row, count only after a release.
+//!
+//! The left stick's directions can be bound too: pushed while a row waits, it
+//! reports that one axis, which the engine takes as an arrow key. A stick held
+//! since before the wait counts once it has been back at the centre. The right
+//! stick is the mouse and can't be bound.
 
 use crate::cpu::Cpu;
 use crate::host::{opengl, video};
@@ -39,13 +49,19 @@ const BUTTON_DPAD_LEFT: u8 = 13;
 const BUTTON_DPAD_RIGHT: u8 = 14;
 /// The joystick buttons the triggers are: JOY12 and JOY13.
 const TRIGGER_BUTTONS: [u32; 2] = [11, 12];
+/// The engine's pointer to the Controls menu's key label that waits for a key,
+/// zero when none does (set at 0x4bc120, cleared by the key at 0x4bc250).
+const BIND_WAITING: u32 = 0x9b_1000;
+/// SDL's buttons past the d-pad: share, the four paddles and the touchpad. They
+/// are JOY15 to JOY20.
+const EXTRA_BUTTONS: std::ops::RangeInclusive<u8> = 15..=20;
 /// JOY14, no real button, bound to `+speed`: held on a light push of the left
 /// stick while "Always run" is on, so that a light push walks and a full push
 /// runs. With it off, Julie walks at any tilt, as in the original.
 const WALK_BUTTON: u32 = 13;
 /// Buttons the joystick reports: SDL's 0 to 10 as they are (JOY1 to JOY11),
-/// then the triggers and the walk button.
-const JOYSTICK_BUTTONS: u32 = 14;
+/// then the triggers, the walk button and the extra buttons.
+const JOYSTICK_BUTTONS: u32 = 20;
 /// The left stick's tilt, its distance from the centre in any direction, up to
 /// which Julie walks; past it she runs. The engine takes the stick as arrow keys
 /// (on or off), so this is the only gentler step it has (user, 2026-11-29: as
@@ -89,7 +105,7 @@ const ROLL_SECTOR: f32 = std::f32::consts::PI / 6.0;
 /// The binds for the joystick's keys. JOYN is SDL button N-1; the d-pad is
 /// the hat, JOY24 to JOY27 (up, down, right, left).
 // No `;` in it: the engine splits commands there, comments too.
-const CONFIG: &str = "// Written by the port for the controller. Changed binds are kept in the game's own settings.
+const CONFIG: &str = "// The port's default controller binds.
 bind JOY1 \"+moveup\"
 bind JOY2 \"+movedown\"
 bind JOY3 \"+use\"
@@ -109,6 +125,11 @@ bind JOY27 \"warpinv defense\"
 ";
 /// The file as the game opens it.
 const CONFIG_FILE: &str = "fakk/fakk2-rust-pad.cfg";
+/// What the file holds once the game's settings have controller binds: only the
+/// walk button's, which is no button the player could bind again.
+const CONFIG_KEPT: &str = "// Written by the port: your controller binds are in the game's settings.
+bind JOY14 \"+speed\"
+";
 static CONFIG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// Worn sticks don't quite centre, so small readings count as none.
@@ -135,11 +156,27 @@ pub struct Pad {
     leftover: [f32; 2],
     /// Whether South holds the menu's mouse button.
     pub clicking: bool,
+    /// While a Controls row waits for a key: the joystick buttons and d-pad
+    /// directions held since before the wait, not reported until released.
+    held_back: Option<HeldBack>,
 }
+
+/// What was already held when a wait began, and is still held.
+#[derive(Clone, Copy)]
+struct HeldBack {
+    buttons: u32,
+    hat: bool,
+    stick: bool,
+}
+
+/// How far the left stick is pushed to count as a direction for a waiting row,
+/// and how close to the centre it must have been if it was pushed before.
+const BIND_TILT: f32 = 0.6;
+const BIND_REST: f32 = 0.3;
 
 impl Default for Pad {
     fn default() -> Pad {
-        Pad { sticks: [[0.0; 2]; 2], triggers: [false; 2], buttons: 0, last: Instant::now(), leftover: [0.0; 2], clicking: false }
+        Pad { sticks: [[0.0; 2]; 2], triggers: [false; 2], buttons: 0, last: Instant::now(), leftover: [0.0; 2], clicking: false, held_back: None }
     }
 }
 
@@ -214,18 +251,34 @@ pub fn joystick(pad: &Pad, menu: bool, runs: bool, crouched: bool, light_walks: 
     let mut axes = [0x8000; 6];
     axes[0] = axis_position(across);
     axes[1] = axis_position(along);
-    let mut buttons = pad.buttons & 0x7ff & !(1 << BUTTON_START);
+    let mut buttons = real_buttons(pad);
     let tilt = distance(x, y);
     if light_walks && runs && tilt >= DEAD_ZONE && tilt < WALK_TILT {
         buttons |= 1 << WALK_BUTTON;
+    }
+    (axes, buttons, hat(pad))
+}
+
+/// The joystick's buttons for the buttons and triggers held, Start left out.
+fn real_buttons(pad: &Pad) -> u32 {
+    let mut buttons = pad.buttons & 0x7ff & !(1 << BUTTON_START);
+    for (index, button) in EXTRA_BUTTONS.enumerate() {
+        if pad.buttons & (1 << button) != 0 {
+            buttons |= 1 << (WALK_BUTTON + 1 + index as u32);
+        }
     }
     for (index, &button) in TRIGGER_BUTTONS.iter().enumerate() {
         if pad.triggers[index] {
             buttons |= 1 << button;
         }
     }
+    buttons
+}
+
+/// The d-pad as the joystick's hat.
+fn hat(pad: &Pad) -> u32 {
     let held = |button: u8| pad.buttons & (1 << button) != 0;
-    let hat = if held(BUTTON_DPAD_UP) {
+    if held(BUTTON_DPAD_UP) {
         0
     } else if held(BUTTON_DPAD_DOWN) {
         18000
@@ -235,8 +288,35 @@ pub fn joystick(pad: &Pad, menu: bool, runs: bool, crouched: bool, light_walks: 
         27000
     } else {
         0xffff
+    }
+}
+
+/// The joystick while a Controls row waits for a key: each button and the
+/// d-pad as they are, and the left stick as one direction, the axis pushed
+/// further at its end; without what was held since before the wait.
+fn joystick_for_a_bind(pad: &mut Pad) -> ([u32; 6], u32, u32) {
+    let (buttons, hat) = (real_buttons(pad), hat(pad));
+    let [x, y] = pad.sticks[0];
+    let tilt = distance(x, y);
+    let before = pad.held_back.unwrap_or(HeldBack { buttons, hat: hat != 0xffff, stick: tilt >= BIND_REST });
+    // A released one is free to count from the next press.
+    let held = HeldBack {
+        buttons: before.buttons & buttons,
+        hat: before.hat && hat != 0xffff,
+        stick: before.stick && tilt >= BIND_REST,
     };
-    (axes, buttons, hat)
+    pad.held_back = Some(held);
+    let mut axes = [0x8000; 6];
+    if !held.stick && tilt >= BIND_TILT {
+        let (axis, value) = if x.abs() >= y.abs() { (0, x) } else { (1, y) };
+        axes[axis] = axis_position(value.signum());
+    }
+    (axes, buttons & !held.buttons, if held.hat { 0xffff } else { hat })
+}
+
+/// Whether a row of the Controls menu waits for a key.
+fn bind_waiting(cpu: &Cpu) -> bool {
+    cpu.r32(BIND_WAITING) != 0
 }
 
 /// Records an axis, numbered as SDL does: left x and y, right x and y, then the
@@ -269,10 +349,14 @@ pub fn removed(cpu: &mut Cpu) {
 /// the view in play.
 pub fn advance(cpu: &mut Cpu) {
     let menu = opengl::menu_shown();
+    let waiting = bind_waiting(cpu);
     let pad = &mut cpu.host.pad;
     let now = Instant::now();
     let elapsed = (now - pad.last).as_secs_f32().min(LONGEST_STEP);
     pad.last = now;
+    if waiting {
+        return;
+    }
     let mut whole = [0i32; 2];
     for axis in 0..2 {
         let wanted: f32 = if menu {
@@ -302,7 +386,9 @@ pub fn set_button(cpu: &mut Cpu, button: u8, down: bool) {
     }
     let pad = &mut cpu.host.pad;
     pad.buttons = if down { pad.buttons | 1 << button } else { pad.buttons & !(1 << button) };
-    let menu = opengl::menu_shown();
+    // While a Controls row waits, only Start (cancel) and the end of the click
+    // that started the wait do anything of their own.
+    let menu = opengl::menu_shown() && !bind_waiting(cpu);
     let escape = button == BUTTON_START || (menu && button == BUTTON_EAST);
     if escape {
         let lparam = video::key_lparam(ESCAPE_SCANCODE).unwrap_or(0) | 1 | if down { 0 } else { 0xc000_0000 };
@@ -352,8 +438,12 @@ pub fn write_caps(cpu: &mut Cpu, at: u32) {
 pub fn write_position(cpu: &mut Cpu, at: u32) {
     // The launcher's Left stick row (`mods/left_stick.rs`): 1 is *Original*.
     let light_walks = super::mod_choice(cpu, "left_stick") != Some(1);
-    let (axes, buttons, hat) =
-        joystick(&cpu.host.pad, opengl::menu_shown(), runs_by_default(cpu), crouch_held(cpu), light_walks);
+    let (axes, buttons, hat) = if bind_waiting(cpu) {
+        joystick_for_a_bind(&mut cpu.host.pad)
+    } else {
+        cpu.host.pad.held_back = None;
+        joystick(&cpu.host.pad, opengl::menu_shown(), runs_by_default(cpu), crouch_held(cpu), light_walks)
+    };
     for (index, value) in axes.iter().enumerate() {
         cpu.w32(at + 8 + 4 * index as u32, *value);
     }
@@ -362,9 +452,42 @@ pub fn write_position(cpu: &mut Cpu, at: u32) {
     cpu.w32(at + 40, hat);
 }
 
+/// Whether the game's settings already bind controller buttons, which the
+/// port's file, run after them, must then leave alone.
+fn has_pad_binds(settings: &str) -> bool {
+    settings.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next().is_some_and(|word| word.eq_ignore_ascii_case("bind"))
+            && words.next().is_some_and(|key| {
+                let key = key.trim_matches('"').to_ascii_uppercase();
+                key.starts_with("JOY") && key != "JOY14"
+            })
+    })
+}
+
+/// The game's `default.cfg` with the controller's default binds after it
+/// (`mods/video_modes.rs` hands the engine this). The file unbinds everything,
+/// so the Controls menu's *Default* button would otherwise leave the
+/// controller without binds until the next start.
+pub fn with_pad_binds(defaults: &[u8]) -> Vec<u8> {
+    [defaults, b"\n", CONFIG.as_bytes()].concat()
+}
+
+/// What the port's binds file holds, from the game's settings (None when it
+/// has none yet): the default binds, or with controller binds there, nothing
+/// that would undo them.
+fn pad_config(settings: Option<&str>) -> &'static str {
+    if settings.is_some_and(has_pad_binds) {
+        CONFIG_KEPT
+    } else {
+        CONFIG
+    }
+}
+
 /// The controller's binds, for a game path relative to its folder: written
 /// once into the port's files folder and handed to the game for its `exec`.
-pub fn config_file(relative: &str) -> Option<&'static Path> {
+/// `settings` is where the game keeps its own binds (`fakk/config.cfg`).
+pub fn config_file(relative: &str, settings: impl FnOnce() -> PathBuf) -> Option<&'static Path> {
     let relative = relative.replace('\\', "/");
     if !relative.trim_start_matches("./").eq_ignore_ascii_case(CONFIG_FILE) {
         return None;
@@ -374,7 +497,8 @@ pub fn config_file(relative: &str) -> Option<&'static Path> {
             let folder = crate::host::launcher::files_folder().unwrap_or_else(|| PathBuf::from("."));
             let path = folder.join("fakk2-rust-pad.cfg");
             std::fs::create_dir_all(&folder).ok()?;
-            std::fs::write(&path, CONFIG).ok()?;
+            let settings = std::fs::read(settings()).ok();
+            std::fs::write(&path, pad_config(settings.as_deref().map(String::from_utf8_lossy).as_deref())).ok()?;
             Some(path)
         })
         .as_deref()
@@ -383,6 +507,84 @@ pub fn config_file(relative: &str) -> Option<&'static Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_button_can_be_bound_while_a_row_waits() {
+        for button in (0..=20).filter(|button| *button != BUTTON_START && !(11..=14).contains(button)) {
+            let mut pad = Pad::default();
+            joystick_for_a_bind(&mut pad);
+            pad.buttons = 1 << button;
+            let (_, buttons, _) = joystick_for_a_bind(&mut pad);
+            assert_eq!(buttons.count_ones(), 1, "button {button}");
+            assert!(buttons.trailing_zeros() < JOYSTICK_BUTTONS && buttons != 1 << WALK_BUTTON, "button {button}");
+        }
+        let mut pad = Pad::default();
+        joystick_for_a_bind(&mut pad);
+        pad.buttons = 1 << BUTTON_DPAD_LEFT;
+        assert_eq!(joystick_for_a_bind(&mut pad).2, 27000);
+    }
+
+    /// The left stick's x and y as a waiting row gets them.
+    fn pushed(pad: &mut Pad, x: f32, y: f32) -> (u32, u32) {
+        pad.sticks[0] = [x, y];
+        let axes = joystick_for_a_bind(pad).0;
+        (axes[0], axes[1])
+    }
+
+    #[test]
+    fn a_push_of_the_left_stick_is_one_direction_for_a_waiting_row() {
+        for (stick, wanted) in [((-0.7, 0.2), (LOW, MIDDLE)), ((0.9, -0.4), (HIGH, MIDDLE)), ((0.3, -0.8), (MIDDLE, LOW)), ((0.0, 1.0), (MIDDLE, HIGH))] {
+            let mut pad = Pad::default();
+            assert_eq!(pushed(&mut pad, 0.0, 0.0), (MIDDLE, MIDDLE));
+            assert_eq!(pushed(&mut pad, stick.0, stick.1), wanted, "{stick:?}");
+        }
+        let mut pad = Pad::default();
+        pushed(&mut pad, 0.0, 0.0);
+        assert_eq!(pushed(&mut pad, 0.4, 0.0), (MIDDLE, MIDDLE));
+    }
+
+    #[test]
+    fn a_stick_held_when_the_row_began_to_wait_counts_after_the_centre() {
+        let mut pad = Pad::default();
+        assert_eq!(pushed(&mut pad, -1.0, 0.0), (MIDDLE, MIDDLE));
+        assert_eq!(pushed(&mut pad, -1.0, 0.0), (MIDDLE, MIDDLE));
+        assert_eq!(pushed(&mut pad, 0.0, 0.0), (MIDDLE, MIDDLE));
+        assert_eq!(pushed(&mut pad, -1.0, 0.0), (LOW, MIDDLE));
+    }
+
+    #[test]
+    fn the_button_that_opened_the_row_counts_only_after_a_release() {
+        let mut pad = Pad::default();
+        pad.buttons = 1 << BUTTON_SOUTH;
+        assert_eq!(joystick_for_a_bind(&mut pad).1, 0);
+        assert_eq!(joystick_for_a_bind(&mut pad).1, 0);
+        pad.buttons = 0;
+        assert_eq!(joystick_for_a_bind(&mut pad).1, 0);
+        pad.buttons = 1 << BUTTON_SOUTH;
+        assert_eq!(joystick_for_a_bind(&mut pad).1, 1);
+    }
+
+    #[test]
+    fn controller_binds_in_the_settings_are_left_alone() {
+        assert!(!has_pad_binds("unbindall\nbind w \"+forward\"\nbind JOY14 \"+speed\"\n"));
+        assert!(has_pad_binds("bind w \"+forward\"\nbind JOY3 \"+use\"\n"));
+        assert!(!CONFIG_KEPT.contains("JOY1 "));
+        assert!(CONFIG_KEPT.contains("bind JOY14 \"+speed\""));
+    }
+
+    #[test]
+    fn the_games_default_cfg_brings_the_controller_binds() {
+        let text = String::from_utf8(with_pad_binds(b"unbindall\r\nbind w \"+forward\"")).unwrap();
+        assert!(text.starts_with("unbindall\r\nbind w \"+forward\"\n"));
+        assert!(text.ends_with(CONFIG));
+    }
+
+    #[test]
+    fn the_default_binds_are_written_only_without_the_players_own() {
+        assert_eq!(pad_config(None), CONFIG);
+        assert_eq!(pad_config(Some("bind w \"+forward\"")), CONFIG);
+        assert_eq!(pad_config(Some("bind JOY2 \"+moveup\"")), CONFIG_KEPT);
+    }
 
     #[test]
     fn a_resting_stick_is_centred() {

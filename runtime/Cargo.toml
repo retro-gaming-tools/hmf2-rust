@@ -11,6 +11,12 @@ symphonia = { version = "=0.5.4", default-features = false, features = ["mp3"] }
 # Shared by every runtime, own copies too: `./port` mounts it, and the
 # generated repo carries it beside `runtime/`.
 recomp-disc = { path = "../disc" }
+# The same way: where settings and files go, and more of the launcher over time.
+recomp-host = { path = "../host" }
+# And the frame counter and notes drawn over the game.
+recomp-hud = { path = "../hud" }
+# And anti-aliasing (MSAA) for what the game draws with OpenGL.
+recomp-msaa = { path = "../msaa" }
 # 3D sound, shared the same way by the ports with "recompOpenAl" in port.json.
 recomp-audio3d = { path = "../audio3d" }
 

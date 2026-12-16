@@ -20341,7 +20341,7 @@ static GAME: loader::Game = loader::Game {
     switches: &[],
     renderers: &[],
     languages: &[],
-    mods: &[loader::ModRow { file: "field_of_view", label: "Field of view", values: &["Automatic", "90 degrees", "95 degrees", "100 degrees", "105 degrees", "Full height"], default: 0, advanced: true, hidden: false }, loader::ModRow { file: "hud_size", label: "HUD size", values: &["Original", "75%", "100%", "125%", "150%"], default: 2, advanced: false, hidden: true }, loader::ModRow { file: "left_stick", label: "Left stick", values: &["Light push walks", "Original"], default: 0, advanced: false, hidden: false }],
+    mods: &[loader::ModRow { file: "field_of_view", label: "graphics: Field of view", values: &["Automatic", "90 degrees", "95 degrees", "100 degrees", "105 degrees", "Full height"], default: 0, advanced: false, hidden: false }, loader::ModRow { file: "hud_size", label: "HUD size", values: &["Original", "75%", "100%", "125%", "150%"], default: 2, advanced: false, hidden: true }, loader::ModRow { file: "left_stick", label: "Left stick", values: &["Light push walks", "Original"], default: 0, advanced: false, hidden: false }],
     checks: &[],
     modules: MODULES,
     table: TABLE,

@@ -7,6 +7,7 @@
 //! A port uses it with `"recompOpenAl": true` in `port.json`, which brings this
 //! crate and the OpenAL Soft library into its builds.
 
+pub mod eax;
 mod lefthanded;
 mod matrix;
 mod openal;

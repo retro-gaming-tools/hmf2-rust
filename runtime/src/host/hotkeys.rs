@@ -23,16 +23,21 @@ const fn f(number: u32) -> u32 {
     KEY_F1 + number - 1
 }
 
-pub const STATS: usize = 0;
-pub const FULLSCREEN: usize = 1;
+pub const ANTI_ALIASING: usize = 0;
+pub const VSYNC: usize = 1;
 pub const HUD_SIZE: usize = 2;
-pub const VSYNC: usize = 3;
+pub const STATS: usize = 3;
+pub const FULLSCREEN: usize = 4;
 
+// In the order of their default keys, which is the order of the launcher's rows (user,
+// 2026-12-11: "order the rows in hotkeys by key"; `hotkeys_are_listed_in_key_order`).
 pub const HOTKEYS: &[Hotkey] = &[
+    // F1: the game's `default.cfg` binds F2 to F6, F9 and F11, and F12 is Steam's screenshot.
+    Hotkey { name: "anti_aliasing", label: "Anti-aliasing", default: f(1), to_game: false },
+    Hotkey { name: "vsync", label: "VSync", default: f(7), to_game: false },
+    Hotkey { name: "hud_size", label: "HUD size", default: f(8), to_game: false },
     Hotkey { name: "stats", label: "Frame counter", default: f(10), to_game: false },
     Hotkey { name: "fullscreen", label: "Fullscreen", default: f(11), to_game: false },
-    Hotkey { name: "hud_size", label: "HUD size", default: f(8), to_game: false },
-    Hotkey { name: "vsync", label: "VSync", default: f(7), to_game: false },
 ];
 
 /// The keys chosen, one per hotkey; empty until something is loaded or chosen.
@@ -197,6 +202,24 @@ mod tests {
     fn vsync_has_its_own_key() {
         assert_eq!((HOTKEYS[VSYNC].name, HOTKEYS[VSYNC].default), ("vsync", f(7)));
         assert_eq!(HOTKEYS.iter().filter(|hotkey| hotkey.default == f(7)).count(), 1);
+    }
+
+    #[test]
+    fn anti_aliasing_is_on_f1_where_the_game_binds_nothing() {
+        assert_eq!((HOTKEYS[ANTI_ALIASING].name, HOTKEYS[ANTI_ALIASING].default), ("anti_aliasing", f(1)));
+        // The game's own keys in its `default.cfg`: F2 to F6, F9 and F11 (fullscreen is the
+        // port's F11, which the game never sees).
+        for (index, hotkey) in HOTKEYS.iter().enumerate().filter(|(index, _)| *index != FULLSCREEN) {
+            assert!(![2, 3, 4, 5, 6, 9, 11].map(f).contains(&hotkey.default), "{}", hotkey.name);
+            assert!(!hotkey.to_game, "{index}");
+        }
+    }
+
+    #[test]
+    fn hotkeys_are_listed_in_key_order() {
+        // The launcher's rows follow the table (user, 2026-12-11).
+        let keys: Vec<u32> = HOTKEYS.iter().map(|hotkey| hotkey.default).collect();
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{keys:?}");
     }
 
     #[test]

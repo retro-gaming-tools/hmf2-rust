@@ -13,12 +13,17 @@
 //! custom sizes (zone `video-modes`, 2026-11-27). `ui_newvidmode` only names the field, so the added entries use
 //! numbers from 20 up, which no `r_mode` has. The game's file isn't changed:
 //! the text is added in memory, to whichever language's pack is loaded.
+//!
+//! Since this replaces `FS_ReadFile`, it also hands the engine `default.cfg`
+//! with the controller's default binds after it (`gamepad::with_pad_binds`).
 
 use crate::code::*;
 use recomp_runtime::{host, Cpu};
 
 /// The file the Video menu is in.
 const MENU_FILE: &str = "ui/options.urc";
+/// The binds the game starts from, and the Controls menu's *Default* runs.
+const DEFAULTS_FILE: &str = "default.cfg";
 /// The last original entries, after which the new ones go.
 const LAST_NAME: &str = "linkstring 9 \"1600 x 1200\"";
 const LAST_ENTRY: &str = "addpopup \"MENU\" \"1600 x 1200\"";
@@ -96,22 +101,28 @@ pub fn f_00430df0(cpu: &mut Cpu) {
         return;
     }
     let name = cpu.string(name_at).replace('\\', "/");
-    if !name.eq_ignore_ascii_case(MENU_FILE) {
+    let menu = name.eq_ignore_ascii_case(MENU_FILE);
+    if !menu && !name.eq_ignore_ascii_case(DEFAULTS_FILE) {
         return;
     }
     let length = cpu.eax;
     let old = cpu.r32(buffer_at);
     let bytes: Vec<u8> = (0..length).map(|n| cpu.r8(old + n)).collect();
-    let desktop = host::video::desktop_size().map(|(w, h)| (w as u32, h as u32));
-    let Some(text) = with_sizes(&String::from_utf8_lossy(&bytes), &added_sizes(desktop)) else {
-        return;
+    let text = if menu {
+        let desktop = host::video::desktop_size().map(|(w, h)| (w as u32, h as u32));
+        let Some(text) = with_sizes(&String::from_utf8_lossy(&bytes), &added_sizes(desktop)) else {
+            return;
+        };
+        text.into_bytes()
+    } else {
+        host::gamepad::with_pad_binds(&bytes)
     };
     let new = call(cpu, ALLOCATE, &[text.len() as u32 + 1]);
     if new == 0 {
         cpu.eax = length;
         return;
     }
-    for (n, byte) in text.bytes().chain(std::iter::once(0)).enumerate() {
+    for (n, byte) in text.iter().copied().chain(std::iter::once(0)).enumerate() {
         cpu.w8(new + n as u32, byte);
     }
     call(cpu, FREE, &[old]);

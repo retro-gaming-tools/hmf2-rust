@@ -36,13 +36,18 @@
 //! linear, distance falloff is min/distance beyond the minimum distance and
 //! silence beyond the maximum, and "right" is up × forward (Miles' left-handed
 //! coordinates). `MASTER_LEVEL` keeps the sum of many samples from clipping.
-//! Of the reverb: the EAX environments' parameters stand for what the
-//! original's providers did, their levels are taken as linear, and with EAX and
-//! EAX 2 the way into the room falls off with the square root of the direct
-//! sound's falloff (a card made distant sounds more reverberant; its formula
-//! isn't known).
+//! Of the software providers' reverb: the EAX environments' parameters stand
+//! for Miles' own reverb, the engine's levels taken as linear.
+//!
+//! The EAX and EAX 2 providers drove a card through DirectSound's EAX property
+//! sets; their room and each sample's way into it follow OpenAL Soft's own EAX
+//! (`recomp_audio3d::eax`, the shared reference since 2026-12-12, as DSOAL
+//! plays them on Windows): `room_for` and `room_send`. Positions and distances
+//! reach Miles in meters (the engine scales its units by 0.01905, 0x4d5e98 in
+//! `fakk2.exe` 1.02), DirectSound's rolloff stays 1.
 
 use crate::cpu::{Cpu, GuestFn};
+use recomp_audio3d::eax::Eax1;
 use recomp_audio3d::{direction, right_of, Layout, Playback, Quality, Renderer, Room, Stream, ROOMS};
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -63,13 +68,6 @@ const LISTENER: u32 = 0x7f00_0001;
 const FIRST_PROVIDER: u32 = 0x7f00_0100;
 /// The engine opens a second, software provider below 32.
 const MAX_SAMPLES: u32 = 64;
-/// EAX 1.0's level of reverb in each environment, 0 GENERIC to 25 PSYCHOTIC:
-/// the volume of the EAX provider's room after the engine sets one. The
-/// engine's own table, which it scales the software provider's reverb with
-/// (0x4f1dac in `fakk2.exe` 1.02), holds the same numbers.
-const EAX_VOLUME: [f32; 26] = [
-    0.5, 0.25, 0.417, 0.653, 0.208, 0.5, 0.403, 0.5, 0.5, 0.361, 0.5, 0.153, 0.361, 0.444, 0.25, 0.111, 0.111, 0.194, 1.0, 0.097, 0.208, 0.652, 1.0, 0.875, 0.139, 0.486,
-];
 const FIRST_SAMPLE: u32 = 0x7f01_0000;
 const SMP_FREE: u32 = 1;
 const SMP_DONE: u32 = 2;
@@ -229,8 +227,9 @@ pub struct Miles {
     /// doesn't with the reverb off.
     room: Option<usize>,
     /// The room the renderer has.
-    renderer_room: Option<usize>,
-    /// The EAX provider's "EAX effect volume".
+    renderer_room: Option<Room>,
+    /// The EAX provider's "EAX effect volume", EAX 1.0's volume: the level of
+    /// the room's late reverb.
     eax_volume: f32,
     next: u32,
     listener: [f32; 3],
@@ -309,15 +308,35 @@ impl Miles {
     }
 
     /// `AIL_set_3D_room_type`: the EAX environment, which the EAX provider
-    /// starts at that environment's level.
+    /// starts at that environment's EAX 1.0 volume. The engine then reads that
+    /// volume back and sets it times the zone's level (0x45d3d0 in `fakk2.exe`
+    /// 1.02). OpenAL Soft keeps the volume when only the environment is set
+    /// (`reverb.cpp`, `DSPROPERTY_EAX_ENVIRONMENT`), which would make each room
+    /// change quieter than the last; the port starts each room at its preset,
+    /// as `docs/sound-modes.md` explains.
     fn set_room(&mut self, room: u32) {
         let room = room as usize;
-        if room < ROOMS.len() {
+        if let Some(preset) = Eax1::preset(room) {
             if self.room != Some(room) {
                 println!("mss32: room {room} ({:?})", self.driver);
             }
             self.room = Some(room);
-            self.eax_volume = EAX_VOLUME[room];
+            self.eax_volume = preset.volume;
+        }
+    }
+
+    /// The room the renderer plays, by the provider. The software providers'
+    /// reverb is the environment at full level, each sample's way into it
+    /// gives the level. EAX: OpenAL Soft's EAX 1.0 room, the environment's
+    /// preset with the volume as its late reverb's level. EAX 2: its
+    /// environment as a whole, its own level (lRoom) included, as setting an
+    /// EAX 2.0 environment resets every property to the preset.
+    fn room_for(&self) -> Option<Room> {
+        let room = self.room?;
+        match self.driver {
+            Driver::Eax => Eax1 { volume: self.eax_volume, ..Eax1::preset(room)? }.room(),
+            Driver::Eax2 => ROOMS.get(room).copied(),
+            Driver::Software | Driver::Dolby | Driver::A3d => ROOMS.get(room).map(|room| Room { gain: 1.0, ..*room }),
         }
     }
 
@@ -602,22 +621,31 @@ fn heard(miles: &Miles, sample: &Sample) -> ([f32; 3], f32, f32) {
 
 /// A 3D sample's level into the room now, and that of its high frequencies
 /// relative to it. 0 without a room.
+///
+/// Software and Dolby: the engine's "Effect volume", falling off as the direct
+/// sound does. EAX and EAX 2: OpenAL Soft's send for an EAX environment
+/// (`recomp_audio3d::eax::room_send`: near full, taking on only the room's
+/// initial decay over the meters beyond the minimum distance), times the
+/// sample's effects level with EAX 2 (its buffer's Room and RoomHF, which
+/// `Msseax2.m3d` sets from it); the EAX provider is always told -1, "by
+/// distance". The room's own level is in the room (`room_for`), not here.
 fn room_send(miles: &Miles, sample: &Sample) -> (f32, f32) {
     let Some(room) = miles.room.filter(|_| sample.three_d) else { return (0.0, 1.0) };
-    let (level, hf, by_card) = match miles.driver {
-        Driver::Software | Driver::Dolby => (sample.reverb.unwrap_or(0.0), 1.0, false),
-        Driver::Eax => (miles.eax_volume, 1.0, true),
-        // The effects level is both the level and the high frequencies' level
-        // on top of it, at the environment's own level (EAX 2's provider).
+    let (_, distance, falloff) = heard(miles, sample);
+    if falloff == 0.0 {
+        return (0.0, 1.0);
+    }
+    let by_card = |decay_time: f32| recomp_audio3d::eax::room_send(falloff, (distance - sample.near).max(0.0), decay_time);
+    let (level, hf) = match miles.driver {
+        Driver::Software | Driver::Dolby => (sample.reverb.unwrap_or(0.0) * falloff, 1.0),
+        Driver::Eax => (by_card(Eax1::preset(room).map_or(1.0, |preset| preset.decay_time)), 1.0),
         Driver::Eax2 => {
             let level = sample.reverb.unwrap_or(1.0);
-            (level * ROOMS[room].gain, level, true)
+            (level * by_card(ROOMS[room].decay_time), level)
         }
-        Driver::A3d => (0.0, 1.0, false),
+        Driver::A3d => (0.0, 1.0),
     };
-    let (_, _, falloff) = heard(miles, sample);
-    let falloff = if by_card { falloff.sqrt() } else { falloff };
-    (level * falloff * sample.volume * miles.master * MASTER_LEVEL, hf)
+    (level * sample.volume * miles.master * MASTER_LEVEL, hf)
 }
 
 /// How many playing samples last over 20 seconds (music), for the `audio` step.
@@ -712,15 +740,14 @@ fn update_streams(miles: &mut Miles) {
             return;
         }
     }
+    let room = miles.room_for();
     let Spatial::OpenAl(renderer) = &mut miles.spatial else { return };
     let placed_by_direction = renderer.layout() != Layout::Stereo;
-    if miles.renderer_room != miles.room {
-        // At full level: how loud the room is, each sample's way into it says.
-        let room = miles.room.map(|room| Room { gain: 1.0, ..ROOMS[room] });
+    if miles.renderer_room != room {
         if let Err(problem) = renderer.set_room(room.as_ref()) {
             println!("mss32: {problem}");
         }
-        miles.renderer_room = miles.room;
+        miles.renderer_room = room;
     }
     // A sample that stopped, ended, was released or was changed loses its
     // streams; resumed, it gets new ones from where it is.
@@ -813,6 +840,23 @@ pub fn report_3d(miles: &mut Miles) -> String {
     }
 }
 
+/// One channel of a sample's sound where it is now, read between frames (the
+/// shared rule, `recomp_host::sound::between`: the nearest frame mirrors a
+/// low-rate sound around its own rate, Drakan's cave whine). After a loop's end
+/// comes its start while it still loops; after the sound's end, silence.
+fn sound_between(sound: &Sound, sample: &Sample, channel: usize, (start, end): (f64, f64)) -> f32 {
+    let frames = sound.frames();
+    let (start, end) = (start as usize, end.ceil() as usize);
+    let looping = sample.loops != 1;
+    let read = |frame: u32| {
+        let frame = frame as usize;
+        let frame = if looping && frame >= end && end > start { start + (frame - end) % (end - start) } else { frame };
+        if frame < frames { sound.samples[frame * sound.channels + channel] } else { 0.0 }
+    };
+    // Every frame past the end goes through `read`, which knows the loop.
+    recomp_host::sound::between(read, sample.position, f64::MAX, false)
+}
+
 /// Adds every playing sample to the mix, stereo at 44100 Hz: `front`, and
 /// `rear`, as long, which only 3D samples with four speakers add to.
 pub fn mix(miles: &mut Miles, front: &mut [f32], rear: &mut [f32], peak: &mut f32) {
@@ -840,8 +884,7 @@ pub fn mix(miles: &mut Miles, front: &mut [f32], rear: &mut [f32], peak: &mut f3
                 sample.status = SMP_DONE;
                 break;
             }
-            let at = sample.position as usize * sound.channels;
-            let (left, right) = (sound.samples[at], sound.samples[at + last]);
+            let (left, right) = (sound_between(&sound, &sample, 0, (start, end)), sound_between(&sound, &sample, last, (start, end)));
             if !streamed {
                 output[0] += left * left_gain;
                 output[1] += right * right_gain;
@@ -1366,13 +1409,80 @@ mod tests {
         // Software: the engine's number, falling off as the direct sound does.
         near(send(Driver::Software, None, Some(0.4)), (0.4 * 0.25, 1.0));
         near(send(Driver::Software, Some(0.9), None), (0.0, 1.0));
-        // EAX: the room's level, whatever a sample is told.
-        near(send(Driver::Eax, Some(-1.0), Some(0.9)), (EAX_VOLUME[5] * 0.5, 1.0));
-        // EAX 2: the sample's level, also for the high frequencies on top.
-        near(send(Driver::Eax2, Some(0.5), None), (0.5 * ROOMS[5].gain * 0.5, 0.5));
-        near(send(Driver::Eax2, Some(-1.0), None), (ROOMS[5].gain * 0.5, 1.0));
+        // EAX: OpenAL Soft's send by distance (the direct sound at a quarter,
+        // 6 m beyond the minimum distance, the preset's decay time), whatever a
+        // sample is told; the volume is the room's late reverb, not the send.
+        let by_card = |decay_time| recomp_audio3d::eax::room_send(0.25, 6.0, decay_time);
+        let eax = by_card(Eax1::preset(5).unwrap().decay_time);
+        assert!(eax > 0.9, "near full, far above the direct sound: {eax}");
+        near(send(Driver::Eax, Some(-1.0), Some(0.9)), (eax, 1.0));
+        // EAX 2: the sample's level, also for the high frequencies on top. The
+        // environment's own level is the room's, not counted here again.
+        near(send(Driver::Eax2, Some(0.5), None), (0.5 * by_card(ROOMS[5].decay_time), 0.5));
+        near(send(Driver::Eax2, Some(-1.0), None), (by_card(ROOMS[5].decay_time), 1.0));
         near(send(Driver::Eax2, Some(0.000_05), None), (0.0, 0.0));
         near(send(Driver::A3d, Some(0.5), Some(0.5)), (0.0, 1.0));
+        // Beyond the maximum distance nothing is heard, nor sent.
+        let mut miles = Miles::default();
+        miles.set_provider(Driver::Eax);
+        miles.set_room(5);
+        miles.samples.insert(FIRST_SAMPLE, Sample { place: [0.0, 0.0, 200.0], ..sample.clone() });
+        assert_eq!(room_send(&miles, &miles.samples[&FIRST_SAMPLE]).0, 0.0);
+    }
+
+    #[test]
+    fn each_driver_plays_the_room_as_its_reference_does() {
+        const CAVE: u32 = 8;
+        let room = |driver: Driver, volume: Option<f32>| {
+            let mut miles = Miles::default();
+            miles.set_provider(driver);
+            assert_eq!(miles.room_for(), None, "no room until the game sets one");
+            miles.set_room(CAVE);
+            if let Some(volume) = volume {
+                miles.eax_volume = volume;
+            }
+            miles.room_for().unwrap()
+        };
+        // EAX: OpenAL Soft's EAX 1.0 room, the preset with the engine's volume
+        // as the late reverb's level; reflections and the room's level stay.
+        let eax = room(Driver::Eax, Some(0.2));
+        assert_eq!((eax.decay_time, eax.decay_hf_ratio, eax.late_gain), (2.886, 1.304, 0.2));
+        assert_eq!((eax.gain, eax.reflections_gain), (ROOMS[8].gain, ROOMS[8].reflections_gain));
+        // EAX 2: the environment as it is, its own level included.
+        assert_eq!(room(Driver::Eax2, None), ROOMS[8]);
+        // The software providers: the environment at full level.
+        assert_eq!(room(Driver::Software, None), Room { gain: 1.0, ..ROOMS[8] });
+    }
+
+    #[test]
+    fn a_low_rate_sample_has_no_mirror_tone_near_its_rate() {
+        // A 200 Hz hum made for 11025 Hz, played as a looping 2D sample: held
+        // samples put a copy at 10825 Hz only 35 dB down (Drakan's cave whine).
+        use recomp_host::sound::measure;
+        let tone: Vec<f32> = measure::tone(200.0, 11_025.0).iter().map(|&s| s as f32 / 32768.0).collect();
+        let sound = Sound { samples: Arc::new(tone), channels: 1, rate: 11_025.0 };
+        let mut miles = Miles::default();
+        miles.samples.insert(FIRST_SAMPLE, Sample { sound: Some(sound), status: SMP_PLAYING, loops: 0, ..Sample::default() });
+        let mut out = vec![0.0; 44_100 * 2];
+        mix(&mut miles, &mut out, &mut [0.0; 44_100 * 2], &mut 0.0);
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        let below = measure::mirror_below(&left, 200.0, 11_025.0, MIX_RATE);
+        assert!(below < -55.0, "the mirror tone is only {below:.1} dB below the hum");
+    }
+
+    #[test]
+    fn between_the_last_frame_of_a_loop_and_its_start() {
+        // Frames 0.1, 0.2, 0.3, 0.4 looping from frame 2, read at half steps.
+        let sound = Sound { samples: Arc::new(vec![0.1, 0.2, 0.3, 0.4]), channels: 1, rate: MIX_RATE };
+        let at = |position: f64, loops: u32| {
+            let sample = Sample { sound: Some(sound.clone()), position, loops, loop_start: 2.0, ..Sample::default() };
+            sound_between(&sound, &sample, 0, loop_span(&sample, 4.0))
+        };
+        assert!((at(0.5, 0) - 0.15).abs() < 1e-6);
+        // After the last frame comes the loop's start, 0.3, again.
+        assert!((at(3.5, 0) - 0.35).abs() < 1e-6);
+        // Played once, silence follows the end.
+        assert!((at(3.5, 1) - 0.2).abs() < 1e-6);
     }
 
     #[test]

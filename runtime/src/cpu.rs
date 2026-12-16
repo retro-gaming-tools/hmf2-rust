@@ -337,6 +337,7 @@ impl Cpu {
     pub fn call(&mut self, address: u32) {
         if address >= IMPORT_BASE {
             let host = &self.imports[(address - IMPORT_BASE) as usize];
+            crate::sys::note_call(self.r32(self.esp));
             if self.trace && self.trace_filter.as_ref().is_none_or(|filter| host.name.contains(filter.as_str())) {
                 let arguments = [self.r32(self.esp + 4), self.r32(self.esp + 8), self.r32(self.esp + 12)];
                 println!("{} {arguments:x?} from {:#x}", host.name, self.r32(self.esp));

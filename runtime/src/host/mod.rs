@@ -6,7 +6,6 @@ pub mod cd_install;
 pub mod ddraw;
 pub mod dinput;
 pub mod disc;
-mod folder_names;
 pub mod language_pack;
 pub mod gamepad;
 mod gl;
@@ -31,7 +30,7 @@ mod user32;
 pub mod video;
 
 use crate::cpu::{Cpu, GuestFn, Host, IMPORT_BASE};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 
 /// Builds a lookup from names to functions. Each entry is a name, the number of
@@ -265,10 +264,35 @@ pub struct Search {
     pub position: usize,
 }
 
+/// One of the game's last file reads or seeks, for the log when a request goes wrong:
+/// a refused allocation is most often a count read from the wrong place in a file
+/// (from Drakan's runtime, 2026-12-12).
+#[derive(Clone, Copy)]
+pub struct FileStep {
+    pub seek: bool,
+    pub handle: u32,
+    /// Where the read started, or where the seek went.
+    pub position: u64,
+    /// Bytes asked for, and bytes that came (a seek: 0 and 0).
+    pub asked: u32,
+    pub came: u32,
+}
+
+/// How many of the last file steps are kept.
+const FILE_TRAIL: usize = 12;
+
 const HEAP_START: u32 = 0x2000_0000;
 const VIRTUAL_START: u32 = 0x6000_0000;
 /// How many freed heap blocks wait before they're handed out again.
 const HEAP_QUARANTINE: usize = 4096;
+/// Freed blocks of this size and up (samples) wait in a queue of their own...
+const HEAP_LARGE_BLOCK: u32 = 16 << 10;
+/// ...which gives back its oldest once it holds more than this.
+const HEAP_QUARANTINE_BYTES: u64 = 8 << 20;
+/// The third word of a heap block's header: in use, in the quarantine, or free.
+const BLOCK_IN_USE: u32 = 0x4b4f_4c42;
+const BLOCK_WAITING: u32 = 0x5449_4157;
+const BLOCK_FREE: u32 = 0x4545_5246;
 
 /// Everything the runtime keeps for the game between calls.
 pub struct State {
@@ -276,12 +300,26 @@ pub struct State {
     pub modules: Vec<LoadedModule>,
     pub last_error: u32,
     pub heap_next: u32,
-    pub free: HashMap<u32, Vec<u32>>,
+    /// The highest `heap_next` has been, for the log's growth lines.
+    pub heap_peak: u32,
+    /// Freed blocks out of the quarantine, by address, with their sizes (rounded, the
+    /// header not counted). Neighbours are joined into one.
+    pub free: BTreeMap<u32, u32>,
+    /// The same blocks by size, for the smallest that fits.
+    pub free_by_size: BTreeSet<(u32, u32)>,
+    /// A free of something that isn't a block in use was logged.
+    pub logged_bad_free: bool,
     /// Blocks freed lately, oldest first, not handed out again yet.
     pub quarantine: VecDeque<u32>,
+    /// Freed big blocks waiting (see `HEAP_LARGE_BLOCK`), oldest first.
+    pub quarantine_large: VecDeque<u32>,
+    /// The sizes of the blocks in `quarantine_large`, added up.
+    pub quarantine_bytes: u64,
     pub virtual_next: u32,
     pub tls: Vec<u32>,
     pub files: HashMap<u32, OpenFile>,
+    /// The last FILE_TRAIL reads and seeks, oldest first.
+    pub file_trail: VecDeque<FileStep>,
     pub searches: HashMap<u32, Search>,
     pub next_handle: u32,
     pub command_line: u32,
@@ -347,11 +385,17 @@ impl State {
             modules: Vec::new(),
             last_error: 0,
             heap_next: HEAP_START,
-            free: HashMap::new(),
+            heap_peak: HEAP_START,
+            free: BTreeMap::new(),
+            free_by_size: BTreeSet::new(),
+            logged_bad_free: false,
             quarantine: VecDeque::new(),
+            quarantine_large: VecDeque::new(),
+            quarantine_bytes: 0,
             virtual_next: VIRTUAL_START,
             tls: Vec::new(),
             files: HashMap::new(),
+            file_trail: VecDeque::with_capacity(FILE_TRAIL),
             searches: HashMap::new(),
             next_handle: 0x100,
             command_line: 0,
@@ -487,44 +531,203 @@ impl Cpu {
         unsafe { std::slice::from_raw_parts_mut(self.memory.add(at as usize), size as usize) }
     }
 
-    /// A small heap for the game: blocks of a size go back on that size's list.
+    /// What the game has freed but the heap holds back, for the log: the used
+    /// heap minus this is what the game still has (or leaked).
+    fn heap_waiting(&self) -> String {
+        let listed = self.host.free.len();
+        let listed_bytes: u64 = self.host.free.values().map(|&size| size as u64).sum();
+        let largest = self.host.free_by_size.last().map_or(0, |&(size, _)| size);
+        let quarantined_bytes: u64 = self.host.quarantine.iter().map(|block| self.r32(block - 16) as u64).sum::<u64>() + self.host.quarantine_bytes;
+        // What the game (and the runtime for it) really has: the figure that must not
+        // climb from one load of a level to the next. (A DLL inside the heap's range
+        // counts as used.)
+        let used = (self.host.heap_next - HEAP_START) as u64;
+        let held = used.saturating_sub(listed_bytes + quarantined_bytes);
+        format!(
+            "{} MiB in use; {listed} freed blocks ({} MiB, the largest {} KiB), {} blocks ({} MiB) in quarantine; runtime holds {}",
+            held >> 20,
+            listed_bytes >> 20,
+            largest >> 10,
+            self.host.quarantine.len() + self.host.quarantine_large.len(),
+            quarantined_bytes >> 20,
+            self.host.audio.held()
+        )
+    }
+
+    /// The game's heap. Each block has a 16-byte header: its size (rounded to 16), the size
+    /// asked for, and whether it is in use. A freed block waits in the quarantine, then
+    /// joins its free neighbours; a request takes the smallest free block that fits and
+    /// leaves the rest free. Until 2026-12-11 freed blocks were kept by exact size and
+    /// reused only for that size: in Drakan's copy, after many level loads 78 of 128 MiB
+    /// were freed blocks of the wrong sizes, and the heap filled anyway.
     pub fn allocate(&mut self, size: u32) -> u32 {
-        let rounded = (size.max(1) + 15) & !15;
-        if let Some(block) = self.host.free.get_mut(&rounded).and_then(|list| list.pop()) {
-            // The size asked for this time: a block of the same rounded size
-            // may have been smaller when it was first handed out, and a
-            // reallocation copies this many bytes. Stale, it cut the last
-            // entry off Drakan's save directory, which it grows 16 entries
-            // at a time, and the save didn't load.
-            self.w32(block - 12, size);
-            return block;
+        // A size near 4 GiB wrapped when rounded: the heap handed out a block for 0 bytes,
+        // and the caller zeroed the size asked for, past the end of guest memory over the
+        // runtime's own data (Drakan, a garbage count while loading, 2026-12-12). Windows
+        // fails such a request, and so does this heap: 0, logged. The limit is the heap's
+        // whole range; `grow` still stops at its top (cgamex86.dll sits inside it).
+        let Some(rounded) = size.max(1).checked_add(15).map(|size| size & !15).filter(|&rounded| rounded < VIRTUAL_START - HEAP_START) else {
+            self.refuse(size);
+            return 0;
+        };
+        let block = match self.host.free_by_size.range((rounded, 0)..).next().copied() {
+            Some((free, block)) => {
+                self.take_free(block, free);
+                if free - rounded >= 32 {
+                    // The rest, with its own header, stays free.
+                    let rest = block + rounded + 16;
+                    self.w32(rest - 16, free - rounded - 16);
+                    self.insert_free(rest, free - rounded - 16);
+                    self.w32(block - 16, rounded);
+                }
+                block
+            }
+            None => self.grow(size, rounded),
+        };
+        // The size asked for this time: a reused block may have been smaller when it was
+        // first handed out, and a reallocation copies this many bytes. Stale, it cut the
+        // last entry off Drakan's save directory, which it grows 16 entries at a time,
+        // and the save didn't load.
+        self.w32(block - 12, size);
+        self.w32(block - 8, BLOCK_IN_USE);
+        block
+    }
+
+    /// Notes a file read or seek for `refuse`'s log line.
+    pub fn note_file_step(&mut self, step: FileStep) {
+        let trail = &mut self.host.file_trail;
+        if trail.len() == FILE_TRAIL {
+            trail.pop_front();
         }
+        trail.push_back(step);
+    }
+
+    /// A request the heap can't meet: logged with where the game asked from, and the
+    /// game's last file reads, since a bad size is most often a count read from the
+    /// wrong place.
+    fn refuse(&mut self, size: u32) {
+        let caller = self.r32(self.esp);
+        let steps: Vec<String> = self
+            .host
+            .file_trail
+            .iter()
+            .map(|step| {
+                let name = self.host.files.get(&step.handle).and_then(|open| open.path.file_name()).map_or("(closed)".into(), |name| name.to_string_lossy());
+                if step.seek {
+                    format!("seek {name} to {:#x}", step.position)
+                } else {
+                    format!("read {name} at {:#x}: {} of {} bytes", step.position, step.came, step.asked)
+                }
+            })
+            .collect();
+        let line = format!("heap: refused {size} bytes ({size:#x}), asked from {caller:#x}; last file steps: {}", steps.join("; "));
+        // Also on stderr: a run with no log file (the checks' zones) still shows it.
+        eprintln!("{line}");
+        crate::runlog::line(&line);
+    }
+
+    /// A new block at the top of the heap.
+    fn grow(&mut self, size: u32, rounded: u32) -> u32 {
         let mut block = self.host.heap_next + 16;
+        let before = self.host.heap_next;
         // A DLL can sit inside the heap's range (FAKK 2's cgamex86.dll at
-        // 0x30000000): the heap steps over it.
+        // 0x30000000): the heap steps over it. Free blocks never reach across it:
+        // only blocks that touch are joined.
         while let Some(end) = self.host.modules.iter().find(|m| block - 16 < m.base + m.size && m.base < block + rounded).map(|m| m.base + m.size) {
             block = ((end + 15) & !15) + 16;
         }
         self.host.heap_next = block + rounded;
+        if self.host.heap_next >= VIRTUAL_START {
+            crate::runlog::line(&format!(
+                "heap: full while asking for {size} bytes; {} MiB used, {}",
+                (before - HEAP_START) >> 20,
+                self.heap_waiting()
+            ));
+        }
         assert!(self.host.heap_next < VIRTUAL_START, "the game's heap is full");
+        // One line each time the heap passes another 16 MiB of its highest so far, so a
+        // log shows how fast it grows.
+        if self.host.heap_next > self.host.heap_peak {
+            if (self.host.heap_peak - HEAP_START) >> 24 != (self.host.heap_next - HEAP_START) >> 24 {
+                let line = format!("heap: {} MiB used, {}", (self.host.heap_next - HEAP_START) >> 20, self.heap_waiting());
+                // Also on stderr: the checks' runs have no log file.
+                eprintln!("{line}");
+                crate::runlog::line(&line);
+            }
+            self.host.heap_peak = self.host.heap_next;
+        }
         self.w32(block - 16, rounded);
-        self.w32(block - 12, size);
         block
     }
 
-    pub fn release(&mut self, block: u32) {
-        if block != 0 {
-            // A freed block is handed out again only after this many later
-            // frees. Drakan calls methods of objects it has already freed
-            // while it shuts down, which Windows' heap tolerates because the
-            // memory keeps its contents for a while; reused at once, the next
-            // allocation overwrote the object's table and the call went to 0.
-            self.host.quarantine.push_back(block);
-            if self.host.quarantine.len() > HEAP_QUARANTINE {
-                let oldest = self.host.quarantine.pop_front().unwrap();
-                let rounded = self.r32(oldest - 16);
-                self.host.free.entry(rounded).or_default().push(oldest);
+    fn take_free(&mut self, block: u32, size: u32) {
+        self.host.free.remove(&block);
+        self.host.free_by_size.remove(&(size, block));
+    }
+
+    /// A free block joined with the free blocks right before and after it; at the top
+    /// of the heap it goes back to the unused space.
+    fn insert_free(&mut self, mut block: u32, mut size: u32) {
+        let next = block + size + 16;
+        if let Some(&after) = self.host.free.get(&next) {
+            self.take_free(next, after);
+            size += 16 + after;
+        }
+        if let Some((&before, &before_size)) = self.host.free.range(..block).next_back() {
+            if before + before_size + 16 == block {
+                self.take_free(before, before_size);
+                size += 16 + before_size;
+                block = before;
             }
+        }
+        self.w32(block - 8, BLOCK_FREE);
+        if block + size == self.host.heap_next {
+            self.host.heap_next = block - 16;
+            return;
+        }
+        self.w32(block - 16, size);
+        self.host.free.insert(block, size);
+        self.host.free_by_size.insert((size, block));
+    }
+
+    pub fn release(&mut self, block: u32) {
+        if block == 0 {
+            return;
+        }
+        // Only a block of this heap, in use: a second free of a block would hand it
+        // out twice.
+        if !(HEAP_START + 16..self.host.heap_next).contains(&block) || self.r32(block - 8) != BLOCK_IN_USE {
+            if !std::mem::replace(&mut self.host.logged_bad_free, true) {
+                crate::runlog::line(&format!("heap: a free of {block:#x}, not a block in use, ignored (logged once)"));
+            }
+            return;
+        }
+        self.w32(block - 8, BLOCK_WAITING);
+        // A freed block is handed out again only after this many later
+        // frees. Drakan calls methods of objects it has already freed
+        // while it shuts down, which Windows' heap tolerates because the
+        // memory keeps its contents for a while; reused at once, the next
+        // allocation overwrote the object's table and the call went to 0.
+        // Big blocks (sound samples, since sound buffers are freed, 2026-12-11) wait
+        // in a queue of their own, which gives back its oldest once it holds more
+        // than HEAP_QUARANTINE_BYTES: in Drakan 4096 of them held 45 MiB.
+        let size = self.r32(block - 16);
+        if size >= HEAP_LARGE_BLOCK {
+            self.host.quarantine_large.push_back(block);
+            self.host.quarantine_bytes += size as u64;
+            while self.host.quarantine_bytes > HEAP_QUARANTINE_BYTES && self.host.quarantine_large.len() > 1 {
+                let oldest = self.host.quarantine_large.pop_front().unwrap();
+                let size = self.r32(oldest - 16);
+                self.host.quarantine_bytes -= size as u64;
+                self.insert_free(oldest, size);
+            }
+            return;
+        }
+        self.host.quarantine.push_back(block);
+        if self.host.quarantine.len() > HEAP_QUARANTINE {
+            let oldest = self.host.quarantine.pop_front().unwrap();
+            let size = self.r32(oldest - 16);
+            self.insert_free(oldest, size);
         }
     }
 
@@ -617,6 +820,135 @@ mod tests {
         assert_eq!(cpu.allocate(64), object);
     }
 
+    /// Frees each block and pushes it through the quarantine.
+    fn free_now(cpu: &mut crate::cpu::Cpu, blocks: &[u32]) {
+        for &block in blocks {
+            cpu.release(block);
+        }
+        // Small blocks kept in use, so the ones pushed through don't join the others.
+        let fillers: Vec<u32> = (0..HEAP_QUARANTINE).map(|_| cpu.allocate(1)).collect();
+        for filler in fillers {
+            cpu.release(filler);
+        }
+    }
+
+    #[test]
+    fn a_freed_block_is_split_for_a_smaller_request() {
+        let mut cpu = test_cpu();
+        let big = cpu.allocate(8 * 1024);
+        let _keep = cpu.allocate(16); // keeps `big` off the top of the heap
+        free_now(&mut cpu, &[big]);
+        let small = cpu.allocate(5 * 1024);
+        assert_eq!(small, big, "the freed block is reused for another size");
+        let rest = cpu.allocate(2 * 1024);
+        assert_eq!(rest, big + 5 * 1024 + 16, "the rest of it, after a new header");
+        assert_eq!(cpu.block_size(rest), 2 * 1024);
+    }
+
+    #[test]
+    fn freed_neighbours_are_joined() {
+        let mut cpu = test_cpu();
+        let blocks: Vec<u32> = (0..3).map(|_| cpu.allocate(1000)).collect();
+        let _keep = cpu.allocate(16);
+        free_now(&mut cpu, &blocks);
+        // Three 1008-byte blocks and two headers between them.
+        let joined = cpu.allocate(3 * 1008 + 2 * 16);
+        assert_eq!(joined, blocks[0]);
+    }
+
+    #[test]
+    fn a_free_block_at_the_top_goes_back_to_the_heap() {
+        let mut cpu = test_cpu();
+        // Fillers below the block, freed after it, push it out of the quarantine.
+        let fillers: Vec<u32> = (0..HEAP_QUARANTINE).map(|_| cpu.allocate(1)).collect();
+        let block = cpu.allocate(4096);
+        cpu.release(block);
+        for filler in fillers {
+            cpu.release(filler);
+        }
+        assert_eq!(cpu.host.heap_next, block - 16, "the heap shrank back");
+        assert!(cpu.host.free.keys().all(|&b| b < cpu.host.heap_next));
+        assert_eq!(cpu.allocate(64), block, "the next block starts there again");
+    }
+
+    #[test]
+    fn big_blocks_leave_the_quarantine_by_size_small_ones_by_count() {
+        let mut cpu = test_cpu();
+        let small: Vec<u32> = (0..100).map(|_| cpu.allocate(32)).collect();
+        for &block in &small {
+            cpu.release(block);
+        }
+        // Forty 1 MiB textures: only about 8 MiB of them wait.
+        let big: Vec<u32> = (0..40).map(|_| cpu.allocate(1 << 20)).collect();
+        for &block in &big {
+            cpu.release(block);
+        }
+        assert!(cpu.host.quarantine_bytes <= super::HEAP_QUARANTINE_BYTES);
+        assert_eq!(cpu.host.quarantine_large.len(), 8);
+        assert!(cpu.host.quarantine_large.contains(&big[39]) && !cpu.host.quarantine_large.contains(&big[0]));
+        // The small ones still wait: the textures didn't push them out.
+        assert!(small.iter().all(|block| cpu.host.quarantine.contains(block)));
+        // One block bigger than the limit waits too, alone.
+        let huge = cpu.allocate(64 << 20);
+        cpu.release(huge);
+        assert_eq!(cpu.host.quarantine_large.iter().copied().collect::<Vec<_>>(), vec![huge]);
+        let counted: u64 = cpu.host.quarantine_large.iter().map(|&block| cpu.r32(block - 16) as u64).sum();
+        assert_eq!(counted, cpu.host.quarantine_bytes);
+    }
+
+    #[test]
+    fn a_second_free_of_a_block_is_ignored() {
+        let mut cpu = test_cpu();
+        let block = cpu.allocate(100);
+        let _keep = cpu.allocate(16);
+        cpu.release(block);
+        cpu.release(block);
+        cpu.release(0x1234);
+        assert_eq!(cpu.host.quarantine.iter().filter(|&&b| b == block).count(), 1);
+    }
+
+    #[test]
+    fn many_loads_of_mixed_sizes_do_not_grow_the_heap() {
+        let mut cpu = test_cpu();
+        let mut peak = Vec::new();
+        for round in 0..20u32 {
+            // A level's textures: sizes differ a little from load to load.
+            let blocks: Vec<u32> = (0..2000u32).map(|i| cpu.allocate(1024 + (i * 7 + round * 13) % 60_000)).collect();
+            for block in blocks {
+                cpu.release(block);
+            }
+            peak.push(cpu.host.heap_peak);
+        }
+        assert!(peak[19] - peak[2] < (peak[2] - super::HEAP_START) / 4, "the heap kept growing: {peak:x?}");
+    }
+
+    #[test]
+    fn the_heap_steps_over_a_dll_and_never_joins_across_it() {
+        let mut cpu = test_cpu();
+        let first = cpu.allocate(16);
+        // A DLL right after the first block, as cgamex86.dll sits at 0x30000000.
+        let base = first + 64;
+        cpu.host.modules.push(super::LoadedModule {
+            name: String::from("cgamex86.dll"),
+            base,
+            entry: 0,
+            exports: Vec::new(),
+            started: true,
+            size: 0x1000,
+            pristine: None,
+            freed: false,
+        });
+        let below = cpu.allocate(16);
+        let above = cpu.allocate(256);
+        let _keep = cpu.allocate(16);
+        assert!(below + 16 <= base, "a block that fits below the DLL stays there");
+        assert!(above - 16 >= base + 0x1000, "a block that doesn't fit goes above it");
+        free_now(&mut cpu, &[below, above]);
+        // Both freed: no block reaches over the DLL.
+        let big = cpu.allocate(0x1000);
+        assert!(big + 0x1000 <= base || big - 16 >= base + 0x1000, "{big:#x} overlaps the DLL at {base:#x}");
+    }
+
     #[test]
     fn blocks_are_aligned_and_do_not_overlap() {
         let mut cpu = test_cpu();
@@ -625,5 +957,29 @@ mod tests {
             assert_eq!(pair[0] % 16, 0);
             assert!(pair[1] >= pair[0] + cpu.block_size(pair[0]));
         }
+    }
+
+    /// Drakan read a garbage count while loading and asked for nearly 4 GiB: rounded up, the
+    /// size wrapped to 0, the heap handed out a block, and GlobalAlloc zeroed 4 GiB from it,
+    /// over the runtime's own memory. Such a request fails now, and the heap goes on.
+    #[test]
+    fn a_request_too_big_for_the_heap_fails_and_changes_nothing() {
+        let mut cpu = test_cpu();
+        let before = cpu.allocate(16);
+        let top = cpu.host.heap_next;
+        for size in [u32::MAX, 0xffff_fff8, 0xffff_fff1, super::VIRTUAL_START - super::HEAP_START] {
+            assert_eq!(cpu.allocate(size), 0, "{size:#x}");
+        }
+        assert_eq!(cpu.host.heap_next, top);
+        let after = cpu.allocate(16);
+        assert!(after > before && after != 0);
+        // GlobalAlloc hands the game the 0 and fills nothing.
+        cpu.w32(cpu.esp + 8, u32::MAX);
+        let global_alloc = crate::host::kernel32::find("GlobalAlloc").unwrap();
+        let esp = cpu.esp;
+        cpu.eax = 1;
+        global_alloc(&mut cpu);
+        assert_eq!(cpu.eax, 0);
+        assert_eq!(cpu.esp, esp + 12);
     }
 }

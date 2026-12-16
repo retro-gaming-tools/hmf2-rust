@@ -532,6 +532,10 @@ pub fn proc_address(cpu: &mut Cpu, name: &str) -> u32 {
         // Compiled vertex arrays are only a hint, and not every driver has them.
         "glLockArraysEXT" => Some((|cpu: &mut Cpu| cpu.finish(0, 2)) as GuestFn),
         "glUnlockArraysEXT" => Some((|cpu: &mut Cpu| cpu.finish(0, 0)) as GuestFn),
+        // What reads the frame reads it with anti-aliasing's samples resolved.
+        "glReadPixels" => Some((|cpu: &mut Cpu| from_frame(cpu, "glReadPixels")) as GuestFn),
+        "glCopyTexImage2D" => Some((|cpu: &mut Cpu| from_frame(cpu, "glCopyTexImage2D")) as GuestFn),
+        "glCopyTexSubImage2D" => Some((|cpu: &mut Cpu| from_frame(cpu, "glCopyTexSubImage2D")) as GuestFn),
         _ => find(name).or_else(|| opengl_calls::find(name)),
     };
     if function.is_none() && name.starts_with("wgl") {
@@ -544,13 +548,23 @@ pub fn proc_address(cpu: &mut Cpu, name: &str) -> u32 {
     cpu.thunk(&format!("opengl32.dll!{name}"), function)
 }
 
+/// A generated call that reads the game's frame (`name`), made with anti-aliasing's samples
+/// resolved into the frame first (`Video::reading_frame`): a screenshot, or a copy of the frame
+/// into a texture, gets the anti-aliased picture, and the game draws into the samples after.
+fn from_frame(cpu: &mut Cpu, name: &str) {
+    let call = opengl_calls::find(name).expect("a generated OpenGL call");
+    let Some(mut video) = cpu.host.video.take() else { return call(cpu) };
+    video.reading_frame(|_| call(cpu));
+    cpu.host.video = Some(video);
+}
+
 /// The frame rate the game is shown at (user, 2026-11-26: 90, as the original
 /// ran on their Windows 98 PC).
 const FRAMES_PER_SECOND: f64 = 90.0;
 
 fn swap(cpu: &mut Cpu) -> u32 {
     if cpu.host.script.scripted {
-        let frame = cpu.host.video.as_ref().and_then(|video| video.game_frame());
+        let frame = cpu.host.video.as_mut().and_then(|video| video.game_frame());
         LAST_FRAME.with(|last| *last.borrow_mut() = frame);
     }
     // The frame rate is paced here, not by the engine's `com_maxfps`, which

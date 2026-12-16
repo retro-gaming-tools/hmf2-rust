@@ -21,7 +21,6 @@ const FORMAT_F32: u32 = 0x8120;
 const PLAYBACK_DEVICE: u32 = 0xffff_ffff;
 const INIT_AUDIO: u32 = 0x10;
 const MUSIC_LEVEL: f32 = 0.7;
-const MIN_VOLUME: f64 = -10_000.0;
 const STATUS_PLAYING: u32 = 1;
 const STATUS_LOOPING: u32 = 4;
 const PLAY_LOOPING: u32 = 1;
@@ -43,11 +42,16 @@ struct Buffer {
     channels: u32,
     bits: u32,
     frequency: f64,
+    /// The rate the buffer was made for, which `SetFrequency(0)`
+    /// (`DSBFREQUENCY_ORIGINAL`) goes back to.
+    native_rate: f64,
     volume: f64,
     pan: f64,
     playing: bool,
     looping: bool,
     position: f64,
+    /// COM references: 1 when made, and the buffer and its samples are freed at 0.
+    references: u32,
 }
 
 struct Music {
@@ -62,6 +66,8 @@ struct Music {
 
 pub struct Audio {
     buffers: HashMap<u32, Buffer>,
+    /// Buffers freed since the start, for the heap log line.
+    freed: u64,
     device_vtable: u32,
     buffer_vtable: u32,
     output: Option<Output>,
@@ -77,10 +83,51 @@ pub struct Audio {
     music_volume: u32,
 }
 
+impl Audio {
+    /// For the heap log line: the sound buffers and the guest memory of their samples.
+    /// (Miles' samples live in the runtime's own memory, not on the game's heap.)
+    pub fn held(&self) -> String {
+        let bytes: u64 = self.buffers.values().filter(|b| b.data != 0).map(|b| b.size as u64).sum();
+        format!("{} sound buffers ({} MiB; {} freed so far)", self.buffers.len(), bytes >> 20, self.freed)
+    }
+}
+
+/// One reference more to a buffer; 1 for one not known (made by nobody here).
+fn add_ref_buffer(cpu: &mut Cpu, this: u32) -> u32 {
+    match cpu.host.audio.buffers.get_mut(&this) {
+        Some(buffer) => {
+            buffer.references += 1;
+            buffer.references
+        }
+        None => 1,
+    }
+}
+
+/// One reference fewer; at none the buffer stops and its samples and object are
+/// freed, as DirectSound frees them. Until 2026-12-11 Release did nothing and
+/// every buffer's samples stayed on the game's heap (Drakan's copy: 241 buffers,
+/// 13 MiB, after some level loads).
+fn release_buffer(cpu: &mut Cpu, this: u32) -> u32 {
+    let audio = &mut cpu.host.audio;
+    let Some(buffer) = audio.buffers.get_mut(&this) else { return 0 };
+    buffer.references = buffer.references.saturating_sub(1);
+    let left = buffer.references;
+    if left == 0 {
+        let removed = audio.buffers.remove(&this).unwrap();
+        audio.freed += 1;
+        if removed.data != 0 {
+            cpu.release(removed.data);
+        }
+        cpu.release(this);
+    }
+    left
+}
+
 impl Default for Audio {
     fn default() -> Audio {
         Audio {
             buffers: HashMap::new(),
+            freed: 0,
             device_vtable: 0,
             buffer_vtable: 0,
             output: None,
@@ -288,7 +335,7 @@ fn create_buffer(cpu: &mut Cpu) -> u32 {
     if data != 0 {
         cpu.fill(data, size, 0);
     }
-    *buffer_mut(cpu, at) = Buffer { data, size, channels, bits, frequency: rate as f64, ..Buffer::default() };
+    *buffer_mut(cpu, at) = Buffer { data, size, channels, bits, frequency: rate as f64, native_rate: rate as f64, references: 1, ..Buffer::default() };
     cpu.w32(out, at);
     DS_OK
 }
@@ -321,7 +368,11 @@ fn build_tables(cpu: &mut Cpu) {
         method!(0x0c, 4, |cpu| { create_buffer(cpu) }),
         method!(0x18, 3, |_cpu| { DS_OK }),
     ]);
-    let mut buffer = common.to_vec();
+    // A buffer counts its references, and its last Release frees it.
+    let mut buffer = vec![
+        method!(0x04, 1, |cpu| { let this = cpu.arg(0); add_ref_buffer(cpu, this) }),
+        method!(0x08, 1, |cpu| { let this = cpu.arg(0); release_buffer(cpu, this) }),
+    ];
     buffer.extend([
         method!(0x10, 3, |cpu| {
             let (this, play, write) = (cpu.arg(0), cpu.arg(1), cpu.arg(2));
@@ -351,7 +402,7 @@ fn build_tables(cpu: &mut Cpu) {
         method!(0x34, 2, |cpu| { let (this, at) = (cpu.arg(0), cpu.arg(1)); buffer_mut(cpu, this).position = at as f64; DS_OK }),
         method!(0x3c, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1) as i32); buffer_mut(cpu, this).volume = value as f64; DS_OK }),
         method!(0x40, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1) as i32); buffer_mut(cpu, this).pan = value as f64; DS_OK }),
-        method!(0x44, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1)); if value != 0 { buffer_mut(cpu, this).frequency = value as f64; } DS_OK }),
+        method!(0x44, 2, |cpu| { let (this, value) = (cpu.arg(0), cpu.arg(1)); set_frequency(buffer_mut(cpu, this), value); DS_OK }),
         method!(0x48, 1, |cpu| { let this = cpu.arg(0); buffer_mut(cpu, this).playing = false; DS_OK }),
         method!(0x4c, 5, |_cpu| { DS_OK }),
         method!(0x50, 1, |_cpu| { DS_OK }),
@@ -375,12 +426,25 @@ fn sample_at(cpu: &Cpu, buffer: &Buffer, frame: u32, channel: u32) -> f32 {
     }
 }
 
-/// Adds one playing buffer to the mix, and moves its position on.
+/// `SetFrequency`: 0 (`DSBFREQUENCY_ORIGINAL`) goes back to the rate the buffer
+/// was made for (DSOAL `Buffer::SetFrequency`).
+fn set_frequency(buffer: &mut Buffer, value: u32) {
+    buffer.frequency = if value == 0 { buffer.native_rate } else { value as f64 };
+}
+
+/// The sound between two frames, `frame` counted in fractions (the shared rule:
+/// taking the nearest frame mirrors a low-rate sound around its own rate, as
+/// Drakan's 11025 Hz cave rumble became a whine at 11 kHz).
+fn sample_between(cpu: &Cpu, buffer: &Buffer, frame: f64, frames: f64, channel: u32) -> f32 {
+    recomp_host::sound::between(|at| sample_at(cpu, buffer, at, channel), frame, frames, buffer.looping)
+}
+
+/// Adds one playing buffer to the mix, and moves its position on. Volume and
+/// pan are DirectSound's, as the shared rules apply them.
 fn mix_buffer(cpu: &Cpu, buffer: &mut Buffer, mix: &mut [f32], peak: &mut f32) {
-    let gain = 10f64.powf(buffer.volume.max(MIN_VOLUME) / 2000.0) as f32;
-    // Panning quietens one side only.
-    let left_gain = gain * 10f64.powf(-buffer.pan.max(0.0) / 2000.0) as f32;
-    let right_gain = gain * 10f64.powf(buffer.pan.min(0.0) / 2000.0) as f32;
+    let gain = recomp_host::sound::amplitude(buffer.volume);
+    let (left, right) = recomp_host::sound::pan_gains(buffer.pan);
+    let (left_gain, right_gain) = (gain * left, gain * right);
     let frame_size = (buffer.channels * buffer.bits / 8).max(1) as f64;
     let step = buffer.frequency / MIX_RATE;
     let frames = buffer.size as f64 / frame_size;
@@ -394,7 +458,7 @@ fn mix_buffer(cpu: &Cpu, buffer: &mut Buffer, mix: &mut [f32], peak: &mut f32) {
             }
             frame -= frames;
         }
-        let (left, right) = (sample_at(cpu, buffer, frame as u32, 0), sample_at(cpu, buffer, frame as u32, 1));
+        let (left, right) = (sample_between(cpu, buffer, frame, frames, 0), sample_between(cpu, buffer, frame, frames, 1));
         output[0] += left * left_gain;
         output[1] += right * right_gain;
         *peak = peak.max(left.abs());
@@ -717,6 +781,23 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn a_buffer_and_its_samples_are_freed_at_its_last_release() {
+        let mut cpu = crate::cpu::test_cpu();
+        let (buffer, data) = (cpu.allocate(8), cpu.allocate(100));
+        cpu.host.audio.buffers.insert(buffer, super::Buffer { data, size: 100, references: 1, ..super::Buffer::default() });
+        assert_eq!(super::add_ref_buffer(&mut cpu, buffer), 2);
+        assert_eq!(super::release_buffer(&mut cpu, buffer), 1);
+        assert!(!cpu.host.quarantine.contains(&data));
+        assert_eq!(super::release_buffer(&mut cpu, buffer), 0);
+        assert!(cpu.host.audio.buffers.is_empty());
+        assert!(cpu.host.quarantine.contains(&data) && cpu.host.quarantine.contains(&buffer));
+        // A late Release finds nothing and frees nothing twice.
+        assert_eq!(super::release_buffer(&mut cpu, buffer), 0);
+        assert_eq!(cpu.host.audio.freed, 1);
+        assert_eq!(super::add_ref_buffer(&mut cpu, buffer), 1);
+    }
+
+    #[test]
     fn frequent_rounds_make_all_the_sound_that_is_due() {
         let start = Instant::now();
         let (mut last, mut made) = (start, 0);
@@ -766,6 +847,47 @@ mod tests {
         recording.add(4, &mix);
         assert_eq!((recording.channels, recording.samples.len()), (4, 8));
         assert_eq!(recording.wav()[22], 4);
+    }
+
+    #[test]
+    fn set_frequency_zero_goes_back_to_the_rate_the_sound_was_made_for() {
+        let mut buffer = super::Buffer { frequency: 22_050.0, native_rate: 22_050.0, ..super::Buffer::default() };
+        super::set_frequency(&mut buffer, 30_000);
+        assert_eq!(buffer.frequency, 30_000.0);
+        super::set_frequency(&mut buffer, 0);
+        assert_eq!(buffer.frequency, 22_050.0);
+    }
+
+    #[test]
+    fn a_low_rate_buffer_has_no_mirror_tone_near_its_rate() {
+        // A 200 Hz hum made for 11025 Hz: held samples put a copy at 10825 Hz
+        // only 35 dB down (Drakan's cave whine). The shared measurement.
+        use recomp_host::sound::measure;
+        let mut cpu = crate::cpu::test_cpu();
+        let tone = measure::tone(200.0, 11_025.0);
+        let frames = tone.len() as u32;
+        let data = cpu.allocate(frames * 2);
+        for (frame, value) in tone.iter().enumerate() {
+            cpu.w16(data + frame as u32 * 2, *value as u16);
+        }
+        let mut buffer = super::Buffer { data, size: frames * 2, channels: 1, bits: 16, frequency: 11_025.0, native_rate: 11_025.0, playing: true, looping: true, ..super::Buffer::default() };
+        let mut mix = vec![0f32; 44_100 * 2];
+        let mut peak = 0f32;
+        super::mix_buffer(&cpu, &mut buffer, &mut mix, &mut peak);
+        let left: Vec<f32> = mix.iter().step_by(2).copied().collect();
+        let below = measure::mirror_below(&left, 200.0, 11_025.0, MIX_RATE);
+        assert!(below < -55.0, "the mirror tone is only {below:.1} dB below the hum");
+        // A volume of -600 is half, and a pan to the right quietens the left only.
+        let mut ramp = super::Buffer { data, size: 4, channels: 1, bits: 16, frequency: 22_050.0, volume: -600.0, pan: 2000.0, playing: true, ..super::Buffer::default() };
+        cpu.w16(data, 0);
+        cpu.w16(data + 2, 16384);
+        let mut short = vec![0f32; 4];
+        super::mix_buffer(&cpu, &mut ramp, &mut short, &mut peak);
+        let half = recomp_host::sound::amplitude(-600.0);
+        let expected = [0.0, 0.0, 0.25 * half * 0.1, 0.25 * half];
+        for (got, want) in short.iter().zip(expected) {
+            assert!((got - want).abs() < 1e-6, "{short:?}");
+        }
     }
 
     #[test]
